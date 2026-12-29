@@ -15,7 +15,7 @@ import { testProvider } from "../src/provider.js";
 import { ProviderRecovery, RESUME_PROMPT } from "../src/core/recovery.js";
 import { setTimeout as delay } from "node:timers/promises";
 
-// Actual pi 1.5 RPC process + fake local model + fake local game. No game/real API/key needed.
+// Actual pi 1.12 RPC process + fake local model + fake local game. No game/real API/key needed.
 const pi = await findExecutable("pi");
 if (!pi) throw new Error("pi.exe/ pi not found on PATH.");
 const seenTools: string[][] = [];
@@ -123,16 +123,87 @@ const game = net.createServer((socket) => {
   socket.on("close", () => sockets.delete(socket));
   socket.on("error", () => undefined);
   const parser = new JsonLines((req) => {
-    let result: unknown;
-    if (req.method === "auth")
-      result = { authenticated: req.params.token === "fake-pipe-token" };
-    else if (req.method === "bench.screen") {
-      screenCalls++;
-      result = { terminal: { lines: ["FAKE GAME SCREEN"] }, network: [] };
-    } else throw new Error("Unexpected bridge method: " + req.method);
-    socket.write(JSON.stringify({ id: req.id, result }) + "\n");
+    try {
+      let result: unknown;
+      if (req.method === "auth") {
+        if (req.params?.token !== "fake-pipe-token") {
+          socket.write(
+            JSON.stringify({
+              id: req.id,
+              error: { code: 401, message: "Unauthorized player token" },
+            }) + "\n",
+          );
+          socket.end();
+          return;
+        }
+        result = { ok: true, authenticated: true, role: "player", protocol: 2 };
+      } else if (req.method === "bench.screen") {
+        screenCalls++;
+        result = {
+          connectedIP: "192.0.2.1",
+          connectedName: "fake",
+          thisComputerIP: "192.0.2.1",
+          cwd: "/",
+          prompt: "> ",
+          awaitingInput: false,
+          inputLocked: false,
+          terminalVisible: true,
+          booting: false,
+          inputEnabled: true,
+          canRunContent: true,
+          ending: false,
+          ramFree: 128,
+          ramTotal: 128,
+          trace: null,
+          shells: { count: 0, ips: [], entries: [] },
+          proxy: null,
+          network: [],
+          processes: {
+            count: 0,
+            ramFree: 128,
+            ramTotal: 128,
+            exes: [],
+          },
+          terminal: {
+            lines: ["FAKE GAME SCREEN"],
+            total: 1,
+            seq: 1,
+            clearEpoch: 1,
+          },
+          tutorialPresent: false,
+          tutorialCompleteFlag: false,
+        };
+      } else {
+        // Extension must never call control-only methods like bench.judge or menu.status.
+        socket.write(
+          JSON.stringify({
+            id: req.id,
+            error: {
+              code: 403,
+              message: "Forbidden bridge method: " + String(req.method),
+            },
+          }) + "\n",
+        );
+        return;
+      }
+      socket.write(JSON.stringify({ id: req.id, result }) + "\n");
+    } catch (e) {
+      assertions = e as Error;
+      socket.write(
+        JSON.stringify({
+          id: req?.id ?? 0,
+          error: { code: 500, message: String((e as Error).message) },
+        }) + "\n",
+      );
+    }
   });
-  socket.on("data", (b) => parser.push(b));
+  socket.on("data", (b) => {
+    try {
+      parser.push(b);
+    } catch (e) {
+      assertions = e as Error;
+    }
+  });
 });
 await mkdir(RUNTIME, { recursive: true });
 await new Promise<void>((resolve) => game.listen(pipe, resolve));
@@ -156,9 +227,11 @@ let ready = false;
 let diagnostic = "";
 const throughput = new OutputThroughput();
 let timer: NodeJS.Timeout | undefined;
-const done = new Promise<void>((resolve, reject) => {
-  rpc.on("fault", reject);
-  rpc.on("record", (e) => {
+const readySignal = Promise.withResolvers<void>();
+const done = Promise.withResolvers<void>();
+rpc.on("fault", (e) => done.reject(e));
+rpc.on("record", (e) => {
+  try {
     if (e.type === "message_start" && e.message?.role === "assistant")
       throughput.start();
     if (e.type === "message_end" && e.message?.role === "assistant")
@@ -168,23 +241,32 @@ const done = new Promise<void>((resolve, reject) => {
       );
     if (e.type === "entry_appended" && e.entry?.customType === "bench.ready") {
       assert.deepEqual(e.entry.data.activeTools, PLAYER_TOOLS);
+      assert.equal(e.entry.data.protocol, 2, "bench.ready protocol must be 2");
+      assert.equal(
+        e.entry.data.nonce,
+        jail.nonce,
+        "bench.ready nonce must match jail nonce",
+      );
       ready = true;
+      readySignal.resolve();
     }
-    if (e.type === "extension_error") reject(new Error(e.error));
+    if (e.type === "extension_error") done.reject(new Error(e.error));
     if (
       e.type === "message_end" &&
       e.message?.role === "assistant" &&
       e.message.stopReason === "error"
     )
-      reject(new Error(e.message.errorMessage));
-    if (e.type === "agent_settled") resolve();
-  });
-  timer = setTimeout(
-    () => reject(new Error("Pi smoke timeout: " + diagnostic.slice(-3000))),
-    60000,
-  );
+      done.reject(new Error(e.message.errorMessage));
+    if (e.type === "agent_settled") done.resolve();
+  } catch (err) {
+    done.reject(err as Error);
+  }
 });
-const observed = done.then(
+timer = setTimeout(
+  () => done.reject(new Error("Pi smoke timeout: " + diagnostic.slice(-3000))),
+  60000,
+);
+const observed = done.promise.then(
   () => undefined,
   (error) => error as Error,
 );
@@ -195,7 +277,17 @@ try {
   console.log(await testProvider(config, "test-only-key", pi));
   rpc.start(pi, jail.args, { cwd: jail.cwd, env: jail.env });
   await rpc.request("get_state");
-  await rpc.request("prompt", { message: "/bench-status" });
+  const handshake = await rpc.request("prompt", { message: "/bench-status" });
+  assert.notEqual(
+    handshake.disposition,
+    "started",
+    "Handshake /bench-status must be handled as a command without a model turn",
+  );
+  if (!ready)
+    await Promise.race([
+      readySignal.promise,
+      delay(3000, undefined, { ref: false }),
+    ]);
   assert.equal(
     ready,
     true,
@@ -203,14 +295,16 @@ try {
   );
   const commands = await rpc.request("get_commands");
   assert.deepEqual(
-    commands.commands.map((c: any) => c.name),
+    commands.commands.map((c: { name: string }) => c.name),
     ["bench-status"],
   );
+  const modelTurnsBefore = modelRequests;
   await rpc.request("prompt", {
     message: "Observe the screen using hn_screen, then stop.",
   });
   const failure = await observed;
   if (failure) throw failure;
+  assert.ok(modelRequests > modelTurnsBefore);
   assert.equal(screenCalls, 1);
   const stats = await rpc.request("get_session_stats");
   assert.ok(
@@ -363,7 +457,7 @@ try {
     "Preflight cancellation waited for model timeout.",
   );
   console.log(
-    "PASS: actual pi 1.5 RPC + high on wire + output-usage TPS + exact player-tool loadout + fake bridge + cancellable blocked preflight. No real API/game used.",
+    "PASS: actual pi 1.12 RPC + high on wire + output-usage TPS + exact player-tool loadout + fake bridge + cancellable blocked preflight. No real API/game used.",
   );
 } finally {
   if (timer) clearTimeout(timer);

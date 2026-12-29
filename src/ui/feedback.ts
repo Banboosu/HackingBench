@@ -7,7 +7,7 @@ import {
 import type { DashboardPaint } from "./dashboard.js";
 
 /**
- * pi 1.5 hard-codes default models for built-in providers only. Its native
+ * pi 1.12 hard-codes default models for built-in providers only. Its native
  * successful /login reports this normal next step as Error for our hashed IDs.
  * Project the exact advisory as a hint until selection, then omit it. Never
  * suppress failed auth, unavailable models, refresh errors or inference errors.
@@ -25,7 +25,8 @@ export function nativeFeedback(
     // own layout/padding/interaction and must retain their normal rendering.
     if (node.constructor === Container)
       return (node as Container).children.flatMap(render);
-    const lines = node.render(width);
+    // pi >=1.6 returns a cached readonly array; copy before shift/pop.
+    const lines = [...node.render(width)];
     // Matching a whole text component, without layout whitespace, also works
     // when native wrapping splits the provider hash over narrow terminal rows.
     const text = stripTerminalSequences(lines.join("")).replace(/\s+/g, "");
@@ -35,14 +36,16 @@ export function nativeFeedback(
       );
     if (!advisory) return lines;
     return needsModel(advisory[1]!)
-      ? new Text(
-          theme.fg(
-            "accent",
-            "Credentials saved. Use /model to select a model.",
-          ),
-          1,
-          0,
-        ).render(width)
+      ? [
+          ...new Text(
+            theme.fg(
+              "accent",
+              "Credentials saved. Use /model to select a model.",
+            ),
+            1,
+            0,
+          ).render(width),
+        ]
       : [];
   };
   const lines = render(document);

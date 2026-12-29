@@ -90,7 +90,7 @@ test("large viewports use their allocated height without duplicate idle status o
     ...emptyDashboard(),
     environment: {
       runtime: "Bun fixture",
-      pi: "1.5.0",
+      pi: "1.12.0",
       game: true,
       dlc: true,
       problems: 0,
@@ -125,7 +125,7 @@ test("successful startup environment inspection appears only in Operator, not na
     inspectEnvironment: async () => ({
       platform: "win32",
       runtime: "Bun fixture",
-      piVersion: "1.5.0",
+      piVersion: "1.12.0",
       gameSource: "fixture-game",
       dlc: true,
       prepared: true,
@@ -482,7 +482,7 @@ test("native start returns promptly, denies duplicate starts, and stop/shutdown 
       "Active telemetry must remain visible.",
     );
     await mock.commands.get("stop").handler("", mock.ctx);
-    assert.equal(stops, 2); // Operation AbortSignal and explicit owned-run cancellation are idempotent.
+    assert.equal(stops, 1); // Each owned runner is stopped exactly once via controller.stop().
     assert.match(
       mock.widgets.get("bench.dashboard").render(120).join("\n"),
       /cleanup finished/,
@@ -514,7 +514,182 @@ test("native start returns promptly, denies duplicate starts, and stop/shutdown 
   } finally {
     await mock.handlers.get("session_shutdown")!();
   }
-  assert.equal(stops, 4);
+  assert.equal(stops, 2);
+});
+// Stop-count regression section complete.
+
+test("start does not require control-plane ctx.model to match the configured endpoint", async () => {
+  const mock = mockPi();
+  let starts = 0;
+  class FakeRunner extends EventEmitter {
+    async run() {
+      starts++;
+      return { status: "cancelled", runId: "no-ctx-model", steps: 0, wallMs: 1 };
+    }
+    stop() {}
+  }
+  await controllerExtension({
+    config: defaults(),
+    demo: false,
+    persist: async () => {},
+    makeRunner: () => new FakeRunner() as unknown as RunController,
+  })(mock.pi);
+  try {
+    await mock.handlers.get("session_start")!({}, mock.ctx);
+    assert.equal(mock.ctx.model, undefined);
+    await mock.commands.get("start").handler("", mock.ctx);
+    await delay(5);
+    assert.equal(
+      mock.notices.some(
+        (n: string) =>
+          n.includes("Select the configured endpoint model") ||
+          n.includes("configured endpoint model using"),
+      ),
+      false,
+      "Runner uses its own isolated pi; control-plane ctx.model is irrelevant.",
+    );
+    const reachedRunner =
+      starts === 1 ||
+      mock.notices.some((n: string) => n.includes("Use native /login"));
+    assert.equal(
+      reachedRunner,
+      true,
+      `Expected launch to proceed past model gate: ${JSON.stringify(mock.notices)}`,
+    );
+  } finally {
+    await mock.handlers.get("session_shutdown")!();
+  }
+});
+
+test("background DETECTING never blocks /start", async () => {
+  const mock = mockPi();
+  let starts = 0;
+  let finishRun: (() => void) | undefined;
+  const fakeEnv = {
+    platform: "win32",
+    runtime: "Bun fixture",
+    piVersion: "1.12.0",
+    gameSource: "fixture",
+    dlc: true,
+    prepared: true,
+    problems: [],
+  };
+  class FakeRunner extends EventEmitter {
+    async run() {
+      starts++;
+      this.emit("phase", "RUNNING");
+      await new Promise<void>((resolve) => {
+        finishRun = resolve;
+      });
+      return { status: "cancelled", runId: "det", steps: 1, wallMs: 10 };
+    }
+    stop() {
+      finishRun?.();
+    }
+  }
+  await controllerExtension({
+    config: defaults(),
+    demo: true,
+    autoInspect: true,
+    inspectEnvironment: async (_c: unknown, signal?: AbortSignal) => {
+      if (signal?.aborted) return fakeEnv;
+      return new Promise<typeof fakeEnv>((resolve) => {
+        signal?.addEventListener("abort", () => resolve(fakeEnv), {
+          once: true,
+        });
+      });
+    },
+    persist: async () => {},
+    makeRunner: () => new FakeRunner() as unknown as RunController,
+  })(mock.pi);
+  try {
+    await mock.handlers.get("session_start")!({}, mock.ctx);
+    await mock.commands.get("start").handler("", mock.ctx);
+    await delay(10);
+    assert.equal(starts, 1, "DETECTING utility must not occupy run slot.");
+    await mock.commands.get("stop").handler("", mock.ctx);
+  } finally {
+    await mock.handlers.get("session_shutdown")!();
+  }
+});
+
+test("utility /doctor never clobbers a completed run phase and snapshot events update metrics", async () => {
+  const mock = mockPi();
+  const fakeEnv = {
+    platform: "win32",
+    runtime: "Bun fixture",
+    piVersion: "1.12.0",
+    gameSource: "fixture",
+    dlc: true,
+    prepared: true,
+    problems: [],
+  };
+  let releaseDoctor: (() => void) | undefined;
+  class FakeRunner extends EventEmitter {
+    async run() {
+      this.emit("state", {
+        phase: "RUNNING",
+        activity: "thinking",
+        paused: false,
+        wallMs: 1500,
+        steps: 9,
+        errors: 0,
+        tokens: 120,
+        llmMs: 400,
+        toolMs: 300,
+        milestones: { tutorialDone: true, missionsFinished: 3, victory: false },
+        providerPauses: 0,
+        providerPauseMs: 0,
+      });
+      await delay(1);
+      return {
+        status: "success",
+        runId: "snap-run",
+        steps: 9,
+        wallMs: 2000,
+        milestones: { tutorialDone: true, missionsFinished: 3, victory: true },
+      };
+    }
+    stop() {}
+  }
+  await controllerExtension({
+    config: defaults(),
+    demo: true,
+    inspectEnvironment: async () => {
+      await new Promise<void>((resolve) => {
+        releaseDoctor = resolve;
+      });
+      return fakeEnv;
+    },
+    persist: async () => {},
+    makeRunner: () => new FakeRunner() as unknown as RunController,
+  })(mock.pi);
+  try {
+    await mock.handlers.get("session_start")!({}, mock.ctx);
+    await mock.commands.get("start").handler("", mock.ctx);
+    await delay(20);
+    const finishedFrame = mock.widgets
+      .get("bench.dashboard")
+      .render(140)
+      .join("\n");
+    assert.match(finishedFrame, /SUCCESS/);
+    assert.match(finishedFrame, /3 done/);
+    const doctorPromise = mock.commands.get("doctor").handler("", mock.ctx);
+    await delay(5);
+    assert.match(
+      mock.widgets.get("bench.dashboard").render(140).join("\n"),
+      /SUCCESS/,
+      "Running a utility command must not overwrite run header phase.",
+    );
+    releaseDoctor?.();
+    await doctorPromise;
+    assert.match(
+      mock.widgets.get("bench.dashboard").render(140).join("\n"),
+      /SUCCESS/,
+    );
+  } finally {
+    await mock.handlers.get("session_shutdown")!();
+  }
 });
 test("native resume keeps the active attempt, displays pause guidance and does not launch a second run", async () => {
   const mock = mockPi();

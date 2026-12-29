@@ -32,6 +32,8 @@ export interface DashboardState {
   surface: string;
   credential: "unknown" | "stored";
   result?: string;
+  gameTimeMs?: number;
+  missionsFinished?: number;
   outputTokens?: number;
   generationMs?: number;
   outputTps?: number;
@@ -92,7 +94,10 @@ export function observeDashboard(state: DashboardState, text: string): void {
   let lines: string[] | undefined;
   try {
     const value = JSON.parse(clean);
-    const terminal = value?.terminal?.lines ?? value?.lines;
+    const terminal =
+      Array.isArray(value?.lines) && value.lines.length > 0
+        ? value.lines
+        : (value?.terminal?.lines ?? value?.lines);
     if (Array.isArray(terminal))
       lines = terminal.filter(
         (line: unknown): line is string => typeof line === "string",
@@ -407,9 +412,11 @@ function operator(
     p.fg("muted", clip(state.surface, width)),
     p.fg(
       "muted",
-      state.nodes === undefined
-        ? "DLC not scored"
-        : `${state.nodes} visible nodes`,
+      state.missionsFinished !== undefined
+        ? `${state.missionsFinished} done · ${state.gameTimeMs !== undefined ? clock(state.gameTimeMs) : "active"}`
+        : state.nodes === undefined
+          ? "DLC not scored"
+          : `${state.nodes} visible nodes`,
     ),
     label("CREDENTIAL"),
     p.fg(

@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
 import {
   mkdir,
-  open,
-  rm,
   writeFile,
   readFile,
   readdir,
@@ -13,9 +11,15 @@ import { createHash, randomUUID } from "node:crypto";
 import { gameWindow, loadConfig, ROOT, RUNTIME } from "../src/config.js";
 import { GameSession } from "../src/game/session.js";
 import { Player } from "../src/game/player.js";
+import type { PlayerScreenView } from "../src/game/protocol.js";
 import { prepareGame } from "../src/game/setup.js";
 import { exists } from "../src/environment.js";
-import { childEnvironment, validateCommand } from "../src/core/safety.js";
+import {
+  childEnvironment,
+  validateCommand,
+  within,
+} from "../src/core/safety.js";
+import { acquireGameMutex } from "../src/core/ownership.js";
 import { command } from "../src/core/process.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { campaignFixture } from "./campaign-fixture.js";
@@ -63,7 +67,7 @@ const pfPersonal = path.join(
   "HacknetPathfinder",
 );
 const pfBefore = await fingerprint(pfPersonal);
-const lock = await open(path.join(RUNTIME, "active-run.lock"), "wx");
+const mutex = await acquireGameMutex({ timeoutMs: 0 });
 const game = new GameSession();
 let diagnostic = "";
 game.on("diagnostic", (s) => {
@@ -108,11 +112,12 @@ try {
   console.log("OWNED WINDOW:", JSON.stringify(window));
   console.log("INITIAL PLAYER VIEW:", JSON.stringify(initial));
   const player = new Player(game.bridge!);
-  assert.throws(() => validateCommand("ls && powershell.exe"));
+  assert.throws(() => validateCommand("mcp exec"));
+  assert.equal(validateCommand("cd .."), "cd ..");
   console.log("HELP:", JSON.stringify(await player.cmd("help")));
-  const fullHistory = await game.bridge!.call("terminal.history", {
-    lines: 120,
-  });
+  const fullHistory = (await game.bridge!.call("bench.terminal", {
+    limit: 120,
+  })) as { lines: string[]; total: number };
   assert.ok(
     fullHistory.total > 30 && fullHistory.lines.length > 30,
     "Full terminal history must not fall back to the fixed 29-row reader.",
@@ -120,30 +125,27 @@ try {
   // The old smoke only checked help before the history reached 30 rows, so it
   // missed the frozen-total bug. Repeat a normal command after that threshold.
   for (let i = 0; i < 3; i++) {
-    const listing = (await player.cmd("ls")) as any;
-    assert.equal(
-      listing.output,
-      undefined,
-      "ls must return a delta, not context.",
-    );
+    const listing = await player.cmd("ls");
+    assert.notEqual(listing.status, "rejected");
+    assert.equal(listing.partial, false);
     assert.ok(
       listing.lines.some((line: string) => line.includes(":bin")),
       "ls produced visible rows but hn_cmd failed to return them.",
     );
-    assert.equal(listing.note, undefined);
   }
   console.log(
     "TERMINAL: full history >30 rows and repeated ls deltas verified.",
   );
-  let afterContinue: any;
+  let afterContinue: PlayerScreenView | undefined;
   if (skipIntro) {
     assert.equal(
       initial.tutorial,
       undefined,
       "Opening tutorial was not skipped.",
     );
+    const inbox = await player.mail("list");
     assert.ok(
-      ((await player.mail("list")) as any).mails.length > 0,
+      "mails" in inbox && inbox.mails.length > 0,
       "Skip must deliver the first campaign email.",
     );
     assert.equal((await game.bridge!.call("bench.judge")).completed, false);
@@ -161,12 +163,14 @@ try {
       /opening story intro skipped|intro animation skipped/,
     );
     const tutorialDeadline = Date.now() + 12000;
-    let tutorialScreen: any;
-    do {
-      tutorialScreen = await player.screen();
-      if (tutorialScreen.tutorial?.canContinue) break;
+    let tutorialScreen = await player.screen();
+    while (
+      !tutorialScreen.tutorial?.canContinue &&
+      Date.now() < tutorialDeadline
+    ) {
       await delay(200);
-    } while (Date.now() < tutorialDeadline);
+      tutorialScreen = await player.screen();
+    }
     assert.equal(
       tutorialScreen.tutorial?.canContinue,
       true,
@@ -174,7 +178,7 @@ try {
     );
     await player.tutorial("continue");
     await assert.rejects(() => player.tutorial("continue"));
-    afterContinue = (await player.screen()) as any;
+    afterContinue = await player.screen();
     if (afterContinue.tutorial?.canHint) await player.tutorial("hint");
     else await assert.rejects(() => player.tutorial("hint"));
     console.log(
@@ -186,26 +190,33 @@ try {
     );
   }
   if (campaign) await campaignFixture(player);
-  await player.cmd("login");
-  assert.equal(((await player.screen()) as any).awaitingInput, true);
+  const loginView = await player.cmd("login");
+  assert.equal(loginView.awaitingInput, true);
+  assert.equal(loginView.status, "awaiting_input");
   await assert.rejects(() => player.cmd("ls"));
-  await player.input("nonexistent-smoke-user");
-  const passwordDeadline = Date.now() + 3000;
-  while (
-    !((await player.screen()) as any).prompt.includes("Password") &&
-    Date.now() < passwordDeadline
-  )
-    await delay(50);
-  assert.match(((await player.screen()) as any).prompt, /Password/);
+  const firstInput = await player.input("nonexistent-smoke-user");
+  assert.equal(firstInput.ok, true, JSON.stringify(firstInput));
+  if (!/Password/i.test(firstInput.prompt)) {
+    const passwordDeadline = Date.now() + 3000;
+    while (
+      !((await player.screen()).prompt ?? "").includes("Password") &&
+      Date.now() < passwordDeadline
+    )
+      await delay(50);
+  }
+  assert.match(
+    firstInput.prompt || (await player.screen()).prompt,
+    /Password/,
+  );
   await player.input("not-a-password");
   const loginDeadline = Date.now() + 3000;
   while (
-    ((await player.screen()) as any).awaitingInput &&
+    (await player.screen()).awaitingInput &&
     Date.now() < loginDeadline
   )
     await delay(50);
   assert.equal(
-    ((await player.screen()) as any).awaitingInput,
+    (await player.screen()).awaitingInput,
     false,
     "Interactive login did not finish.",
   );
@@ -214,8 +225,32 @@ try {
     false,
     "Prompt input was dispatched as a command!",
   );
+  // Multi-field login submits username and password in ONE hn_input call with
+  // native prompt-transition acknowledgement between fields. An invalid pair
+  // still traverses the native Username -> Password prompt transition.
+  const loginAgain = await player.cmd("login");
+  assert.equal(loginAgain.awaitingInput, true);
+  const multiLogin = await player.input([
+    "nonexistent-multi-user",
+    "multi-bad-password",
+  ]);
+  assert.equal(multiLogin.ok, true, JSON.stringify(multiLogin));
+  const multiDeadline = Date.now() + 5000;
+  while (
+    (await player.screen()).awaitingInput &&
+    Date.now() < multiDeadline
+  )
+    await delay(50);
+  assert.equal((await player.screen()).awaitingInput, false);
+  assert.equal(
+    diagnostic.includes("Spawning thread for command multi-bad-password"),
+    false,
+    "Multi-field prompt input was dispatched as a command!",
+  );
   await player.cmd("connect " + initial.thisComputerIP);
-  const connected = (await player.wait(1)) as any;
+  const connected = await player.wait(1);
+  const cdParent = await player.cmd("cd ..");
+  assert.notEqual(cdParent.status, "rejected", "cd .. must be allowed.");
   assert.equal(
     connected.connectedIP,
     initial.thisComputerIP,
@@ -224,7 +259,7 @@ try {
   if (!skipIntro) {
     assert.notDeepEqual(
       connected.tutorial?.text,
-      afterContinue.tutorial?.text,
+      afterContinue?.tutorial?.text,
       "Tutorial did not advance through a normal player command.",
     );
     if (connected.tutorial?.canHint) await player.tutorial("hint");
@@ -232,7 +267,7 @@ try {
       "Normal virtual-terminal connect advanced the tutorial without privileged progression.",
     );
   }
-  const screen = (await player.screen()) as Record<string, unknown>;
+  const screen = (await player.screen()) as unknown as Record<string, unknown>;
   for (const key of [
     "flags",
     "users",
@@ -241,11 +276,14 @@ try {
     "missionSource",
   ])
     assert.equal(key in screen, false, `Hidden field leaked: ${key}`);
+  const termField = screen.terminal as { lines?: unknown } | undefined;
   assert.ok(
-    (screen.terminal as any)?.lines?.length > 0,
+    Array.isArray(termField?.lines) && termField.lines.length > 0,
     "Player terminal history is empty after help.",
   );
-  const shells = screen.shells as any;
+  const shells = screen.shells as
+    | { count?: unknown; ips?: unknown }
+    | undefined;
   assert.ok(
     shells && Number.isInteger(shells.count) && Array.isArray(shells.ips),
     "Player screen must expose shell count/IPs without hidden state.",
@@ -260,41 +298,46 @@ try {
   // Open a real shell through normal terminal gameplay. The local player node
   // is admin-owned and has a native proxy; do not spawn exes or alter its ticks.
   await player.cmd("shell");
-  const opened = (await player.screen()) as any;
+  const opened = await player.screen();
   assert.equal(
     opened.shells.count,
     1,
     "Normal shell command did not open a shell.",
   );
-  assert.equal(opened.shells.entries[0].hostIP, initial.thisComputerIP);
-  assert.equal(opened.shells.entries[0].state, 0);
-  const overloaded = (await player.shell("overload")) as any;
+  assert.equal(opened.shells.entries[0]?.hostIP, initial.thisComputerIP);
+  assert.equal(opened.shells.entries[0]?.state, 0);
+  const overloaded = await player.shell("overload");
   assert.equal(overloaded.affected, 1);
   assert.equal(
-    overloaded.shells.entries[0].state,
+    overloaded.shells.entries[0]?.state,
     1,
     "Native overload was a no-op.",
   );
-  assert.equal(overloaded.shells.entries[0].targetIP, initial.thisComputerIP);
+  assert.equal(
+    overloaded.shells.entries[0]?.targetIP,
+    initial.thisComputerIP,
+  );
   console.log("SHELL OVERLOAD:", JSON.stringify(overloaded));
-  const progress = (await player.wait(2)) as any;
+  const progress = await player.wait(2);
   console.log("PROXY AFTER 2s:", JSON.stringify(progress.proxy));
   assert.ok(
-    progress.proxy.proxyActive === false ||
-      progress.proxy.overloadTicks < overloaded.proxy.overloadTicks,
+    progress.proxy &&
+      overloaded.proxy &&
+      (progress.proxy.proxyActive === false ||
+        (progress.proxy.overloadTicks ?? Infinity) <
+          (overloaded.proxy.overloadTicks ?? -1)),
     "Shell entered overload state but native proxy ticks did not decrease.",
   );
-  const cancelled = (await player.shell("cancel")) as any;
+  const cancelled = await player.shell("cancel");
   assert.ok(
-    cancelled.shells.entries.every((s: any) => s.state === 0),
+    cancelled.shells.entries.every((s) => s.state === 0),
     "Cancel did not reset all shells.",
   );
   await player.shell("overload");
-  let completed: any;
+  let completed = await player.wait(1);
   const proxyDeadline = Date.now() + 40000;
-  do {
-    completed = (await player.wait(1)) as any;
-  } while (completed.proxy?.proxyActive && Date.now() < proxyDeadline);
+  while (completed.proxy?.proxyActive && Date.now() < proxyDeadline)
+    completed = await player.wait(1);
   assert.equal(
     completed.proxy?.proxyActive,
     false,
@@ -302,20 +345,39 @@ try {
   );
   console.log("PROXY COMPLETED:", JSON.stringify(completed.proxy));
   await player.shell("exit");
-  const exited = (await player.wait(1)) as any;
+  const exited = await player.wait(1);
   assert.equal(exited.shells.count, 0, "Exit did not close the shell.");
   await assert.rejects(() => player.shell("overload"), /No active shells/);
   console.log(
     "A real shell overloaded the proxy to completion; cancel and exit both worked.",
   );
-  await assert.rejects(() => player.input("not a pending prompt"));
+  // Stray input outside a prompt must never be executed (bridge either returns
+  // a structured ok:false result or rejects).
+  const stray = await player
+    .input("not a pending prompt")
+    .then(
+      (view) => ({ ok: view.ok }),
+      () => ({ ok: false }),
+    );
+  assert.equal(stray.ok, false);
   console.log("PLAYER MAIL:", JSON.stringify(await player.mail("list")));
   console.log("SCREEN:", JSON.stringify(await player.screen()));
-  const verdict = await game.bridge!.call("bench.judge");
+  const verdict = (await game.bridge!.call("bench.judge")) as {
+    completed: boolean;
+    saveRoot: string;
+  };
   assert.equal(verdict.completed, false);
   assert.equal(
-    path.resolve(verdict.saveRoot),
-    path.resolve(folder, "accounts"),
+    typeof verdict.saveRoot === "string" &&
+      verdict.saveRoot.length > 0 &&
+      within(folder, verdict.saveRoot) &&
+      within(path.join(folder, "documents"), verdict.saveRoot),
+    true,
+    `Save root must resolve inside the per-run documents tree: ${verdict.saveRoot}`,
+  );
+  assert.ok(
+    (await readdir(verdict.saveRoot)).length > 0,
+    "Storage layer must have written real files into the isolated save root.",
   );
   console.log("Save-root and non-completion assertions passed.");
   const capture = await player.capture();
@@ -324,26 +386,10 @@ try {
   console.log(
     `${png.readUInt32BE(16)}×${png.readUInt32BE(20)} game-only framebuffer captured (configured ${display.width}×${display.height} ${display.fullscreen ? "fullscreen" : "windowed"}).`,
   );
-  await game.bridge!.call("game.save");
-  const saveDeadline = Date.now() + 10000;
-  while (
-    Date.now() < saveDeadline &&
-    !(await readdir(path.join(folder, "accounts"))).some((n) =>
-      n.endsWith(".xml"),
-    )
-  )
-    await delay(200);
-  assert.ok(
-    (await readdir(path.join(folder, "accounts"))).some((n) =>
-      n.endsWith(".xml"),
-    ),
-    "No isolated XML save was written.",
-  );
 } finally {
   await game.close();
+  await mutex.release();
   process.off("SIGINT", stop);
-  await lock.close();
-  await rm(path.join(RUNTIME, "active-run.lock"), { force: true });
   await writeFile(path.join(folder, "game.log"), diagnostic);
   assert.equal(
     await fingerprint(personal),

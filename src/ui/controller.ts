@@ -21,6 +21,7 @@ import { report } from "../report.js";
 import { testProvider } from "../provider.js";
 import { normalizeThinking, thinkingLevelsFor } from "../pi/thinking.js";
 import { redact, terminalText } from "../core/safety.js";
+import type { RunSnapshot } from "../core/benchmark.js";
 import {
   appendDashboard,
   dashboardLines,
@@ -59,9 +60,19 @@ export function controllerExtension(options: ControllerOptions) {
     let ctx: ExtensionContext | undefined;
     let repaint: (() => void) | undefined;
     let timer: ReturnType<typeof setInterval> | undefined;
-    let runner: RunController | undefined;
-    let task: Promise<void> | undefined;
-    let operation: AbortController | undefined;
+    // Active benchmark run owns state.phase and run telemetry. Background
+    // utility checks (DETECTING, DOCTOR) never overwrite run state.
+    let currentRun:
+      | {
+          controller: RunController;
+          task: Promise<void>;
+          abort: AbortController;
+        }
+      | undefined;
+    let utility:
+      | { label: string; task: Promise<void>; abort: AbortController }
+      | undefined;
+    let runStartedOnce = false;
     let closed = false;
     let state = emptyDashboard();
     let activeConfig: BenchConfig | undefined;
@@ -92,44 +103,54 @@ export function controllerExtension(options: ControllerOptions) {
       update();
     };
     const stop = async () => {
-      operation?.abort();
-      runner?.stop();
-      if (task) await task;
+      utility?.abort.abort();
+      const tasks: Promise<unknown>[] = [];
+      if (currentRun) {
+        currentRun.abort.abort();
+        currentRun.controller.stop();
+        tasks.push(currentRun.task);
+      }
+      if (utility) tasks.push(utility.task);
+      await Promise.allSettled(tasks);
     };
-    const launch = (
+    const busyMessage = (errorPrefix?: string): string =>
+      errorPrefix ?? "An operation is already active. Use /stop first.";
+    const launchUtility = (
       label: string,
       action: (signal: AbortSignal) => Promise<void>,
     ) => {
-      if (task) {
-        notify("An operation is already active. Use /stop first.", "warning");
+      if (utility) {
+        notify(busyMessage(), "warning");
         return;
       }
-      operation = new AbortController();
-      state.phase = label;
-      state.activity = label.toLowerCase();
-      state.log = "";
+      const abort = new AbortController();
+      const ownsIdlePhase = !runStartedOnce && !currentRun;
+      if (ownsIdlePhase) {
+        state.phase = label;
+        state.activity = label.toLowerCase();
+        state.log = "";
+      }
       update();
-      task = Promise.resolve()
-        .then(() => action(operation!.signal))
+      let selfTask: Promise<void>;
+      selfTask = Promise.resolve()
+        .then(() => action(abort.signal))
         .catch((error) => {
-          state.phase = "ERROR";
+          if (closed || abort.signal.aborted) return;
+          if (state.phase === label) state.phase = "ERROR";
           notify((error as Error).message, "error");
         })
         .finally(() => {
-          task = undefined;
-          runner = undefined;
-          operation = undefined;
-          activeConfig = undefined;
-          state.activity = "idle";
-          state.phase =
-            state.phase === "ERROR"
-              ? "ERROR"
-              : state.result
-                ? "FINISHED"
-                : "IDLE";
+          if (utility?.task === selfTask) utility = undefined;
+          if (!currentRun && !runStartedOnce) {
+            if (state.phase === label) state.phase = "IDLE";
+            if (state.activity === label.toLowerCase())
+              state.activity = "idle";
+          }
           update();
         });
+      utility = { label, task: selfTask, abort };
     };
+
     const loadKey = async (snapshot: BenchConfig) => {
       const key = await projectKey(snapshot);
       if (!key)
@@ -187,10 +208,14 @@ export function controllerExtension(options: ControllerOptions) {
     };
     await registerEndpoint();
 
-    pi.registerEntryRenderer(
-      "bench.notice",
-      (entry) => new Text(safe(String((entry.data as any)?.text ?? "")), 0, 0),
-    );
+    pi.registerEntryRenderer("bench.notice", (entry) => {
+      const data = entry.data;
+      const text =
+        data && typeof data === "object" && "text" in data
+          ? String(data.text)
+          : "";
+      return new Text(safe(text), 0, 0);
+    });
     pi.on("session_start", (_event, context) => {
       ctx = context;
       if (options.secretPrompts) options.secretPrompts.context = context;
@@ -251,8 +276,12 @@ export function controllerExtension(options: ControllerOptions) {
       timer.unref();
       state.log = "";
       if (options.autoInspect)
-        launch("DETECTING", async () => {
-          const env = await (options.inspectEnvironment ?? inspect)(config);
+        launchUtility("DETECTING", async (signal) => {
+          const env = await (options.inspectEnvironment ?? inspect)(
+            { ...config },
+            signal,
+          );
+          signal.throwIfAborted();
           state.environment = {
             runtime: env.runtime,
             pi: env.piVersion ?? "not found",
@@ -266,7 +295,7 @@ export function controllerExtension(options: ControllerOptions) {
     });
     pi.on("session_shutdown", async () => {
       closed = true;
-      if (timer) clearInterval(timer);
+      clearInterval(timer);
       await stop();
       await saving.catch(() => undefined);
       secrets.clear();
@@ -367,15 +396,15 @@ export function controllerExtension(options: ControllerOptions) {
         },
       });
     };
+    const ensureConfigEditable = () => {
+      if (closed) throw new Error("Workbench is closing.");
+      if (currentRun || utility?.label === "SETUP")
+        throw new Error("Use /stop before changing benchmark settings.");
+    };
     command(
       "config",
       "Benchmark settings: L0/L1, text/text+image, game window, context/output and paths; /config [field [value]]",
       async (args, context) => {
-        const ensureEditable = () => {
-          if (closed) throw new Error("Workbench is closing.");
-          if (task)
-            throw new Error("Use /stop before changing benchmark settings.");
-        };
         const edit = async (field: BenchSetting, raw?: string) => {
           if (raw === undefined) {
             if (field.choices) {
@@ -396,7 +425,7 @@ export function controllerExtension(options: ControllerOptions) {
           if (raw === undefined) return;
           // Recheck after a dialog: a concurrent programmatic /start must not
           // mutate the active attempt or change its tool loadout.
-          ensureEditable();
+          ensureConfigEditable();
           await commit(changeSetting(config, field, raw));
           if (field.key === "gameSource" || field.key === "piExecutable")
             state.environment = undefined;
@@ -408,7 +437,7 @@ export function controllerExtension(options: ControllerOptions) {
             }`,
           );
         };
-        ensureEditable();
+        ensureConfigEditable();
         if (args) {
           const [, key, value] = args.match(/^(\S+)(?:\s+([\s\S]+))?$/)!;
           await edit(benchSetting(key!), value);
@@ -417,7 +446,7 @@ export function controllerExtension(options: ControllerOptions) {
         // Reuse native pi dialogs; each accepted edit saves immediately. Esc
         // cancels the current prompt, and Esc on this menu returns to the deck.
         while (!closed) {
-          ensureEditable();
+          ensureConfigEditable();
           const labels = BENCH_SETTINGS.map((field) =>
             safe(`${field.label} · ${settingValue(config, field)}`),
           );
@@ -436,8 +465,7 @@ export function controllerExtension(options: ControllerOptions) {
       "provider",
       "Configure endpoint (no key here), refresh catalog or enter a manual model",
       async (_args, context) => {
-        if (task)
-          throw new Error("Use /stop before changing provider configuration.");
+        ensureConfigEditable();
         const choice = await context.ui.select("Provider / endpoint", [
           "CommandCode",
           "OpenAI",
@@ -452,7 +480,7 @@ export function controllerExtension(options: ControllerOptions) {
             notify("Simulation: no catalog request was sent.");
             return;
           }
-          launch("MODELS", async (signal) => {
+          launchUtility("MODELS", async (signal) => {
             const snapshot = { ...config };
             const key = await loadKey(snapshot);
             const models = await discoverModels(snapshot, key, signal);
@@ -531,110 +559,171 @@ export function controllerExtension(options: ControllerOptions) {
     command(
       "start",
       "Start one restricted game attempt (or a safe demo in --demo mode)",
-      async (_args, context) => {
-        if (!demo && context.model?.provider !== endpointIdentity(config))
-          throw new Error(
-            "Select the configured endpoint model using native /model first.",
-          );
-        if (!demo && context.model) {
-          const level = normalizeThinking(context.model, config.thinking);
-          if (level !== config.thinking) {
-            pi.setThinkingLevel(level);
-            await commit({ ...config, thinking: level });
-            notify(
-              `Thinking adjusted to ${level} for ${context.model.id} (supported: ${thinkingLevelsFor(context.model).join(", ")}).`,
-            );
-          }
+      async () => {
+        if (currentRun) {
+          notify("An operation is already active. Use /stop first.", "warning");
+          return;
         }
+        if (utility?.label === "SETUP")
+          throw new Error(
+            "Setup is running. Use /stop before starting a run.",
+          );
+        // Cancel background non-exclusive utility work (DETECTING / DOCTOR /
+        // preflight) so it never competes with or overwrites the active run.
+        if (utility) utility.abort.abort();
         const snapshot = { ...config };
-        launch(demo ? "DEMO" : "STARTING", async (signal) => {
-          const key = demo ? "" : await loadKey(snapshot);
-          signal.throwIfAborted();
-          state = {
-            ...emptyDashboard(),
-            phase: demo ? "DEMO" : "STARTING",
-            activity: "initializing",
-            environment: state.environment,
-            credential: key ? "stored" : "unknown",
-          };
-          activeConfig = lastRunConfig = snapshot;
-          runner = (options.makeRunner ?? (() => new RunController()))();
-          signal.addEventListener("abort", () => runner?.stop(), {
-            once: true,
-          });
-          runner.on("phase", (phase) => {
-            state.phase = phase;
-            update();
-          });
-          runner.on("paused", (reason) => {
-            state.log = safe(
-              `Model requests PAUSED · /retry to continue · game clock still running. ${reason}`,
-            );
-            update();
-          });
-          runner.on("resumed", () => {
-            state.log = "";
-            update();
-          });
-          runner.on("activity", (activity) => {
-            state.activity = safe(activity);
-            update();
-          });
-          runner.on("metrics", (metrics) => {
-            Object.assign(state, metrics);
-            update();
-          });
-          runner.on("action", (text) => {
-            state.action = safe(text).slice(-1000);
-            state.activity = "tool execution";
-            appendDashboard(state, "action", state.action);
-            update();
-          });
-          runner.on("observation", (text) => {
-            observeDashboard(state, safe(text));
-            update();
-          });
-          runner.on("reasoning", (text) => {
-            // An empty delta is our assistant-turn reset from RunController.
-            state.reasoning = text
-              ? safe(state.reasoning + text).slice(-6000)
-              : "";
-            if (text) state.activity = "thinking";
-            update();
-          });
-          runner.on("assistant", (text) => {
-            state.assistant = text
-              ? safe(state.assistant + text).slice(-2000)
-              : "";
-            if (text) state.activity = "responding";
-            update();
-          });
-          runner.on("log", (text) => {
-            appendDashboard(state, "system", safe(text));
-            update();
-          });
-          const result = await runner.run(snapshot, key, demo);
-          state.result = result.status;
-          state.wallMs = result.wallMs;
-          state.steps = result.steps;
-          if (result.tokens !== undefined) state.tokens = result.tokens;
-          if (result.llmMs !== undefined) state.llmMs = result.llmMs;
-          if (result.toolMs !== undefined) state.toolMs = result.toolMs;
-          state.outputTps = result.outputTps ?? state.outputTps;
-          state.log = `${demo ? "SIMULATED / NOT SCORED" : result.status.toUpperCase()} · ${result.runId} · ${result.steps} tools · ${Math.round(result.wallMs / 1000)}s`;
+        state = {
+          ...emptyDashboard(),
+          phase: "IDLE",
+          activity: "initializing",
+          environment: state.environment,
+          credential: "unknown",
+        };
+        activeConfig = lastRunConfig = snapshot;
+        runStartedOnce = true;
+        const r = (options.makeRunner ?? (() => new RunController()))();
+        const abort = new AbortController();
+        const applySnapshot = (snap: RunSnapshot) => {
+          if (currentRun?.controller !== r) return;
+          state.phase = snap.phase;
+          state.activity = snap.paused ? "paused" : safe(snap.activity);
+          state.wallMs = snap.wallMs;
+          state.steps = snap.steps;
+          state.tokens = snap.tokens;
+          state.llmMs = snap.llmMs;
+          state.toolMs = snap.toolMs;
+          if (snap.outputTokens !== undefined)
+            state.outputTokens = snap.outputTokens;
+          if (snap.generationMs !== undefined)
+            state.generationMs = snap.generationMs;
+          if (snap.outputTps !== undefined)
+            state.outputTps = snap.outputTps;
+          if (snap.tpsSamples !== undefined)
+            state.tpsSamples = snap.tpsSamples;
+          if (snap.gameTimeMs !== undefined)
+            state.gameTimeMs = snap.gameTimeMs;
+          if (snap.milestones)
+            state.missionsFinished = snap.milestones.missionsFinished;
+          update();
+        };
+        const applyMetrics = (
+          metrics: Record<string, number | undefined>,
+        ) => {
+          Object.assign(state, metrics);
+        };
+        r.on("state", applySnapshot);
+        r.on("phase", (phase) => {
+          if (currentRun?.controller !== r) return;
+          state.phase = String(phase);
           update();
         });
+        r.on("paused", (reason) => {
+          state.log = safe(
+            `Model requests PAUSED · /retry to continue · game clock still running. ${reason}`,
+          );
+          update();
+        });
+        r.on("resumed", () => {
+          state.log = "";
+          update();
+        });
+        r.on("activity", (activity) => {
+          state.activity = safe(activity);
+          update();
+        });
+        r.on("metrics", (metrics) => {
+          applyMetrics(metrics);
+          update();
+        });
+        r.on("action", (text) => {
+          state.action = safe(text).slice(-1000);
+          state.activity = "tool execution";
+          appendDashboard(state, "action", state.action);
+          update();
+        });
+        r.on("observation", (text) => {
+          observeDashboard(state, safe(text));
+          update();
+        });
+        r.on("reasoning", (text) => {
+          state.reasoning = text
+            ? safe(state.reasoning + text).slice(-6000)
+            : "";
+          if (text) state.activity = "thinking";
+          update();
+        });
+        r.on("assistant", (text) => {
+          state.assistant = text
+            ? safe(state.assistant + text).slice(-2000)
+            : "";
+          if (text) state.activity = "responding";
+          update();
+        });
+        r.on("log", (text) => {
+          appendDashboard(state, "system", safe(text));
+          update();
+        });
+        const entry = {
+          controller: r,
+          abort,
+          task: Promise.resolve() as Promise<void>,
+        };
+        currentRun = entry;
+        entry.task = Promise.resolve()
+          .then(async () => {
+            const key = demo ? "" : await loadKey(snapshot);
+            abort.signal.throwIfAborted();
+            const result = await r.run(snapshot, key, demo);
+            if (currentRun?.controller !== r) return;
+            state.result = result.status;
+            state.wallMs = result.wallMs;
+            state.steps = result.steps;
+            if (result.tokens !== undefined) state.tokens = result.tokens;
+            if (result.llmMs !== undefined) state.llmMs = result.llmMs;
+            if (result.toolMs !== undefined) state.toolMs = result.toolMs;
+            state.outputTps = result.outputTps ?? state.outputTps;
+            if (result.gameTimeMs !== undefined)
+              state.gameTimeMs = result.gameTimeMs;
+            if (result.milestones)
+              state.missionsFinished = result.milestones.missionsFinished;
+            state.activity = "idle";
+            state.phase =
+              result.status === "preflight_failed" ? "ERROR" : "FINISHED";
+            state.log = safe(
+              result.status === "preflight_failed"
+                ? `Preflight failed · ${result.error ?? "run /doctor to check environment"}`
+                : `${demo ? "SIMULATED / NOT SCORED" : result.status.toUpperCase()} · ${result.runId} · ${result.steps} tools · ${Math.round(result.wallMs / 1000)}s${result.status === "game_over" && result.gameOverReason ? ` (${result.gameOverReason})` : ""}`,
+            );
+            update();
+          })
+          .catch((error) => {
+            if (abort.signal.aborted) {
+              if (!state.result) state.phase = "IDLE";
+              state.activity = "idle";
+              update();
+              return;
+            }
+            if (!closed) {
+              state.phase = "ERROR";
+              state.activity = "idle";
+              notify((error as Error).message, "error");
+            }
+          })
+          .finally(() => {
+            if (currentRun === entry) currentRun = undefined;
+            update();
+          });
       },
     );
     command(
       "retry",
       "Resume the same live player/game after an API failure; game time was not paused",
       async () => {
-        if (!task || !runner)
+        if (!currentRun)
           throw new Error(
             "No live paused run. /retry cannot reopen a finished attempt.",
           );
-        await runner.resume();
+        await currentRun.controller.resume();
       },
     );
     command(
@@ -653,7 +742,8 @@ export function controllerExtension(options: ControllerOptions) {
           notify("Simulation: no provider request was sent.");
           return;
         }
-        if (task) throw new Error("An operation is already active.");
+        if (currentRun || utility?.label === "SETUP")
+          throw new Error("An operation is already active.");
         if (context.model?.provider !== endpointIdentity(config))
           throw new Error(
             "Use /model to select the configured endpoint first.",
@@ -665,27 +755,28 @@ export function controllerExtension(options: ControllerOptions) {
           ))
         )
           return;
+        ensureConfigEditable();
         const snapshot = { ...config };
-        launch("PREFLIGHT", async (signal) => {
+        launchUtility("PREFLIGHT", async (signal) => {
           const key = await loadKey(snapshot);
-          const env = await inspect(snapshot);
+          const env = await (options.inspectEnvironment ?? inspect)(snapshot, signal);
           signal.throwIfAborted();
           if (!env.pi) throw new Error("Project pi executable not found.");
-          state.log = await testProvider(snapshot, key, env.pi, signal);
-          notify(state.log);
+          const result = await testProvider(snapshot, key, env.pi, signal);
+          signal.throwIfAborted();
+          state.log = safe(result);
+          notify(result);
         });
       },
     );
-    command(
-      "doctor",
-      "Inspect local prerequisites without launching the game",
-      async () => {
-        launch("DOCTOR", async () => {
-          state.log = JSON.stringify(await inspect(config));
-          notify(state.log);
-        });
-      },
-    );
+    command("doctor", "Inspect local prerequisites without launching the game", async () => {
+      launchUtility("DOCTOR", async (signal) => {
+        const summary = JSON.stringify(await (options.inspectEnvironment ?? inspect)({ ...config }, signal));
+        signal.throwIfAborted();
+        if (!currentRun) state.log = safe(summary);
+        notify(summary);
+      });
+    });
     command(
       "setup",
       "Prepare isolated game copy, without launching",
@@ -694,10 +785,16 @@ export function controllerExtension(options: ControllerOptions) {
           notify("Simulation: setup skipped.");
           return;
         }
-        launch("SETUP", async () => {
+        if (currentRun)
+          throw new Error(
+            "A run is active. Use /stop before running setup.",
+          );
+        launchUtility("SETUP", async () => {
           await prepareGame(config, (text) => {
-            state.log = safe(text);
-            update();
+            if (!currentRun) {
+              state.log = safe(text);
+              update();
+            }
           });
         });
       },

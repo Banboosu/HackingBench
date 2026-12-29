@@ -46,8 +46,13 @@ export const configSchema = z
     gameWindowWidth: z.number().int().min(640).max(4096).default(1920),
     gameWindowHeight: z.number().int().min(480).max(4096).default(1080),
     gameFullscreen: z.boolean().default(false),
-    // Startup-only animation skip + normal tutorial kill; no mission/flag writes.
+    // Startup-only animation skip + normal tutorial close; no mission/flag writes.
     skipIntro: z.boolean().default(false),
+    // Optional non-secret custom HTTP headers (e.g. User-Agent required by compatible proxies).
+    // Stored in plaintext bench.json; API keys still go through HACKINGBENCH_API_KEY.
+    headers: z
+      .record(z.string().min(1).max(64), z.string().max(512))
+      .optional(),
   })
   .refine(
     (config) => config.maxOutputTokens < config.contextWindow,

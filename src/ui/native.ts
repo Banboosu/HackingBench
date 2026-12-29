@@ -67,7 +67,7 @@ export async function createWorkbench(
     secretPrompts.attach(modelRuntime);
     // Keep pi's background network activity disabled via PI_OFFLINE, but let its
     // explicit /login and /model actions refresh our registered endpoint catalog.
-    // ModelRuntime 1.5 reads PI_OFFLINE at construction, irrespective of
+    // ModelRuntime 1.12 reads PI_OFFLINE at construction, irrespective of
     // allowModelNetwork. Set policy through its public refresh API here.
     const refresh = modelRuntime.refresh.bind(modelRuntime);
     modelRuntime.refresh = (options) =>

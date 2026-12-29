@@ -3,11 +3,71 @@ import assert from "node:assert/strict";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { temporaryDirectory } from "./fixtures.js";
 import path from "node:path";
-import { createJail, SYSTEM_PROMPT, CHEATSHEET } from "../src/pi/jail.js";
-import { defaults } from "../src/config.js";
+import {
+  buildPiConfig,
+  createJail,
+  resolvePlayerModelSpec,
+  SYSTEM_PROMPT,
+  CHEATSHEET,
+} from "../src/pi/jail.js";
+import { configSchema, defaults } from "../src/config.js";
+import { CONTROLLER_DIR, endpointIdentity } from "../src/pi/project.js";
+import { randomUUID } from "node:crypto";
+import {
+  manualModel,
+  saveModelCache,
+} from "../src/pi/discovery.js";
 import { providerCatalog, steamLibraryPaths } from "../src/environment.js";
 import { PLAYER_TOOLS } from "../src/core/safety.js";
 import extension from "../extension/hacknet-player.js";
+
+test("isolated pi models.json includes optional non-secret provider headers only when set", async () => {
+  const dir = await temporaryDirectory("jail-headers-");
+  try {
+    const parsedWithHeaders = configSchema.parse({
+      headers: { "User-Agent": "opencode/2.3.2" },
+    });
+    assert.deepEqual(parsedWithHeaders.headers, {
+      "User-Agent": "opencode/2.3.2",
+    });
+    const withHeaders = await createJail(
+      { ...defaults(), headers: { "User-Agent": "opencode/2.3.2" } },
+      dir,
+      "dummy-secret",
+      "tcp://127.0.0.1:1",
+      "pipe-token",
+    );
+    assert.equal(withHeaders.args.includes("--no-session"), true);
+    const modelsRaw: unknown = JSON.parse(
+      await readFile(path.join(dir, "pi-agent", "models.json"), "utf8"),
+    );
+    assert.ok(modelsRaw && typeof modelsRaw === "object" && "providers" in modelsRaw);
+    const providers = modelsRaw.providers;
+    assert.ok(providers && typeof providers === "object" && "bench" in providers);
+    const bench = providers.bench;
+    assert.ok(bench && typeof bench === "object" && "headers" in bench);
+    assert.deepEqual(bench.headers, { "User-Agent": "opencode/2.3.2" });
+    assert.ok(!JSON.stringify(modelsRaw).includes("dummy-secret"));
+
+    const dir2 = await temporaryDirectory("jail-noheaders-");
+    try {
+      await createJail(defaults(), dir2, "dummy-secret", "test-pipe", "tok");
+      const plainRaw: unknown = JSON.parse(
+        await readFile(path.join(dir2, "pi-agent", "models.json"), "utf8"),
+      );
+      assert.ok(plainRaw && typeof plainRaw === "object" && "providers" in plainRaw);
+      const plainProviders = plainRaw.providers;
+      assert.ok(plainProviders && typeof plainProviders === "object" && "bench" in plainProviders);
+      const plainBench = plainProviders.bench;
+      assert.ok(plainBench && typeof plainBench === "object");
+      assert.equal("headers" in plainBench, false);
+    } finally {
+      await rm(dir2, { recursive: true, force: true });
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test("isolated pi config never stores credentials or discovers global extensions", async () => {
   const dir = await temporaryDirectory("jail-");
@@ -186,6 +246,115 @@ function mockPi(ignoreSelection = false) {
   };
   return { pi, tools, handlers };
 }
+test("resolvePlayerModelSpec clamps thinking via catalog capability and honors text+image", async () => {
+  const dir = await temporaryDirectory("model-spec-");
+  const baseUrl = `https://jail-spec-${randomUUID()}.example/v1`;
+  const baseConfig = { ...defaults(), baseUrl, model: "test-model" };
+  const cacheFile = path.join(
+    CONTROLLER_DIR,
+    `${endpointIdentity(baseConfig)}.catalog.json`,
+  );
+  try {
+    await saveModelCache(baseConfig, [
+      {
+        ...manualModel({ ...baseConfig, contextWindow: 64000, maxOutputTokens: 4096 }, true),
+        contextWindow: 128000,
+        thinkingLevelMap: { high: null },
+        input: ["text"],
+      },
+    ]);
+    const spec = await resolvePlayerModelSpec({
+      ...baseConfig,
+      thinking: "high",
+      observation: "text+image",
+    });
+    assert.equal(spec.reasoning, true);
+    assert.equal(spec.thinking, "medium");
+    assert.deepEqual(
+      spec.input,
+      ["text", "image"],
+      "Explicit text+image must never narrow to text-only",
+    );
+
+    const offJail = await buildPiConfig(
+      { ...baseConfig, thinking: "off" },
+      { mode: "player", runDir: path.join(dir, "off"), key: "k", pipe: "p", token: "t" },
+    );
+    assert.equal(offJail.thinking, "off");
+    assert.equal(
+      offJail.args[offJail.args.indexOf("--thinking") + 1],
+      "off",
+    );
+    const models = JSON.parse(
+      await readFile(path.join(dir, "off", "pi-agent", "models.json"), "utf8"),
+    );
+    assert.equal(models.providers.bench.models[0].reasoning, true);
+    assert.equal(offJail.env.HACKINGBENCH_RUN_NONCE, offJail.nonce);
+    assert.ok(offJail.nonce.length > 0);
+
+    await saveModelCache(baseConfig, [
+      manualModel(baseConfig, false),
+    ]);
+    const nonReasoning = await resolvePlayerModelSpec({
+      ...baseConfig,
+      thinking: "high",
+    });
+    assert.deepEqual(
+      { reasoning: nonReasoning.reasoning, thinking: nonReasoning.thinking },
+      { reasoning: false, thinking: "off" },
+    );
+  } finally {
+    await rm(cacheFile, { force: true });
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("probe jail config builds --no-tools args without player extension or bridge credentials", async () => {
+  const dir = await temporaryDirectory("probe-jail-");
+  try {
+    const jail = await buildPiConfig(defaults(), {
+      mode: "probe",
+      runDir: dir,
+      key: "probe-key",
+      pipe: "should-not-leak",
+      token: "should-not-leak",
+      nonce: "probe-nonce",
+    });
+    assert.ok(jail.args.includes("--no-tools"));
+    assert.ok(jail.args.includes("--mode"));
+    assert.ok(jail.args.includes("rpc"));
+    assert.equal(jail.args.includes("--tools"), false);
+    assert.equal(jail.args.includes("-e"), false);
+    assert.equal(
+      jail.args.filter((a) => a === "--system-prompt").length,
+      1,
+    );
+    assert.equal(
+      jail.args[jail.args.indexOf("--system-prompt") + 1],
+      "You are a connectivity test. Reply READY. Do not call tools.",
+    );
+    assert.equal(jail.args.includes("SYSTEM_PROMPT"), false);
+    assert.ok(!jail.args.some((a) => a.includes("hacknet-player.ts")));
+    assert.equal(jail.env.HACKINGBENCH_PIPE, undefined);
+    assert.equal(jail.env.HACKINGBENCH_PIPE_TOKEN, undefined);
+    assert.equal(jail.env.HACKINGBENCH_API_KEY, "probe-key");
+    assert.equal(jail.nonce, "probe-nonce");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("L0 prompt omits strategy/story hints and L1 cheatsheet uses exact exe filenames", () => {
+  assert.doesNotMatch(SYSTEM_PROMPT, /overload/i);
+  assert.doesNotMatch(
+    SYSTEM_PROMPT,
+    /Sequencer|eOS_DeviceScanner|eosDeviceScan|SSHcrack/i,
+  );
+  assert.match(CHEATSHEET, /eosDeviceScan\.exe/);
+  assert.doesNotMatch(CHEATSHEET, /eOS_DeviceScanner/);
+  assert.match(CHEATSHEET, /scp/);
+});
+
 test("player extension hardens loadout and denies unknown tools without an admission limit", async () => {
   const mock = mockPi();
   extension(mock.pi);

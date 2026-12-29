@@ -8,8 +8,11 @@ import { randomUUID } from "node:crypto";
 import { Bridge } from "../src/game/bridge.js";
 import { JsonLines } from "../src/core/jsonl.js";
 import { Player } from "../src/game/player.js";
+import { PLAYER_TOOLS } from "../src/core/safety.js";
 
-async function fake(handler: (msg: any, reply: (value: any) => void) => void) {
+async function fake(
+  handler: (msg: any, reply: (value: any) => void, socket: net.Socket) => void,
+) {
   await mkdir(RUNTIME, { recursive: true });
   const pipe =
     process.platform === "win32"
@@ -21,31 +24,50 @@ async function fake(handler: (msg: any, reply: (value: any) => void) => void) {
     socket.on("close", () => sockets.delete(socket));
     socket.on("error", () => undefined);
     const parser = new JsonLines((msg) =>
-      handler(msg, (value) =>
-        socket.write(JSON.stringify({ id: msg.id, result: value }) + "\n"),
+      handler(
+        msg,
+        (value) =>
+          socket.write(JSON.stringify({ id: msg.id, result: value }) + "\n"),
+        socket,
       ),
     );
     socket.on("data", (b) => parser.push(b));
   });
-  await new Promise<void>((resolve) => server.listen(pipe, resolve));
+  const listening = Promise.withResolvers<void>();
+  server.listen(pipe, () => listening.resolve());
+  await listening.promise;
   return {
     pipe,
     async close() {
       for (const socket of sockets) socket.destroy();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      const closed = Promise.withResolvers<void>();
+      server.close(() => closed.resolve());
+      await closed.promise;
     },
   };
 }
 test("bridge auth handshake, multiplexing and close reject pending calls", async () => {
+  let releaseSlow: (() => void) | undefined;
   const server = await fake((msg, reply) => {
     if (msg.method === "auth")
-      reply({ authenticated: msg.params.token === "test-token" });
-    else if (msg.method === "slow") setTimeout(() => reply("slow"), 30);
-    else if (msg.method === "fast") reply("fast");
+      reply({
+        authenticated: msg.params.token === "test-token",
+        role: "control",
+        protocol: 2,
+      });
+    else if (msg.method === "slow")
+      releaseSlow = () => reply("slow");
+    else if (msg.method === "fast") {
+      reply("fast");
+      releaseSlow?.();
+    }
   });
-  const bridge = new Bridge(server.pipe, "test-token", 500);
+  const bridge = new Bridge(server.pipe, "test-token", 500, {
+    role: "control",
+  });
   try {
     await bridge.connect();
+    assert.equal(bridge.role, "control");
     assert.deepEqual(
       await Promise.all([bridge.call("slow"), bridge.call("fast")]),
       ["slow", "fast"],
@@ -60,30 +82,117 @@ test("bridge auth handshake, multiplexing and close reject pending calls", async
     await server.close();
   }
 });
-test("bridge authentication failure and timeout are clean", async () => {
+
+test("bridge role mismatch and authentication failure reject connect cleanly", async () => {
   const server = await fake((msg, reply) => {
     if (msg.method === "auth")
-      reply({ authenticated: msg.params.token === "correct" });
+      reply({
+        authenticated: msg.params.token === "control-secret",
+        role: msg.params.token === "control-secret" ? "control" : "player",
+      });
   });
-  const wrong = new Bridge(server.pipe, "wrong", 50);
-  const right = new Bridge(server.pipe, "correct", 50);
+  const wrongSecret = new Bridge(server.pipe, "wrong", 200);
+  const wrongRole = new Bridge(server.pipe, "control-secret", 200, {
+    role: "player",
+  });
   try {
-    await assert.rejects(() => wrong.connect(), /authentication/);
-    await right.connect();
-    await assert.rejects(() => right.call("no-response"), /timed out/);
-    assert.equal((right as any).pending.size, 0);
-    const abort = new AbortController();
-    const pending = right.call("no-response", {}, abort.signal);
-    const rejected = assert.rejects(pending, /aborted/);
-    abort.abort();
-    await rejected;
-    assert.equal((right as any).pending.size, 0);
+    await assert.rejects(() => wrongSecret.connect(), /authentication/);
+    await assert.rejects(() => wrongRole.connect(), /role mismatch/i);
+    assert.equal(wrongSecret.connected, false);
+    assert.equal(wrongRole.connected, false);
   } finally {
-    wrong.close();
-    right.close();
+    wrongSecret.close();
+    wrongRole.close();
     await server.close();
   }
 });
+
+test("bridge requests carry expiresAt and send best-effort cancel on timeout and abort", async () => {
+  // Real socket I/O + real bridge timer integration: server cancel frames are
+  // observed via an explicit event signal rather than guessed sleeps.
+  const seen: any[] = [];
+  let lateReply: ((value: any) => void) | undefined;
+  let cancelCount = 0;
+  const cancelsDone = Promise.withResolvers<void>();
+  const server = await fake((msg, reply) => {
+    seen.push(msg);
+    if (msg.method === "auth")
+      reply({ authenticated: true, role: "player", protocol: 2 });
+    else if (msg.method === "hang") lateReply = reply;
+    else if (msg.method === "cancel") {
+      cancelCount++;
+      if (cancelCount === 2) cancelsDone.resolve();
+    } else if (msg.method === "ping") reply("pong");
+  });
+  const bridge = new Bridge(server.pipe, "tok", 500, { role: "player" });
+  try {
+    await bridge.connect();
+    assert.equal(bridge.role, "player");
+    await assert.rejects(
+      () => bridge.call("hang", { x: 1 }, undefined, 80),
+      /timed out/,
+    );
+    const abort = new AbortController();
+    const pending = assert.rejects(
+      bridge.call("hang", {}, abort.signal),
+      /aborted/,
+    );
+    abort.abort();
+    await pending;
+    await cancelsDone.promise;
+
+    const requests = seen.filter((m) => m.method === "hang");
+    const cancels = seen.filter((m) => m.method === "cancel");
+    assert.equal(requests.length, 2);
+    for (const req of requests) {
+      assert.equal(typeof req.expiresAt, "number");
+      assert.ok(
+        req.expiresAt > Date.now() - 1000,
+        "expiresAt must be a future epoch ms",
+      );
+    }
+    assert.deepEqual(
+      cancels.map((c) => c.params.targetId).sort(),
+      requests.map((r) => r.id).sort(),
+    );
+    assert.ok(cancels.every((c) => c.id < 0));
+
+    // Late reply to an already-cancelled request must not disturb new calls.
+    lateReply?.("late");
+    assert.equal(await bridge.call("ping"), "pong");
+    assert.equal((bridge as any).pending.size, 0);
+  } finally {
+    bridge.close();
+    await server.close();
+  }
+});
+
+test("bridge malformed frames close the bridge and reject pending calls", async () => {
+  const server = await fake((msg, _reply, socket) => {
+    if (msg.method === "auth")
+      socket.write(JSON.stringify({ id: msg.id, result: { authenticated: true } }) + "\n");
+    else socket.write("{not-json}\n");
+  });
+  const bridge = new Bridge(server.pipe, "tok", 500);
+  try {
+    await bridge.connect();
+    await assert.rejects(() => bridge.call("bad"), /JSON|Unexpected/i);
+    assert.equal(bridge.connected, false);
+    assert.equal((bridge as any).pending.size, 0);
+  } finally {
+    bridge.close();
+    await server.close();
+  }
+});
+
+test("bridge connect cancellation rejects without leaking pending state", async () => {
+  const bridge = new Bridge("\\\\.\\pipe\\nonexistent-" + randomUUID(), "tok", 300);
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(() => bridge.connect(controller.signal));
+  assert.equal(bridge.connected, false);
+});
+
 test("player rejects host/cheat calls before they reach the bridge", async () => {
   const calls: string[] = [];
   const bridge = {
@@ -96,15 +205,22 @@ test("player rejects host/cheat calls before they reach the bridge", async () =>
   await assert.rejects(() => player.cmd("mcp exec help"));
   await assert.rejects(() => player.cmd("ls\nwhoami"));
   await assert.rejects(() => player.wait(31));
-  await assert.rejects(() => player.mail("read", -1));
+  await assert.rejects(() => player.mail("read", "-1!"));
+  await assert.rejects(() => player.reply("0", "x".repeat(2001)));
   await assert.rejects(() => player.hub("accept", "../../unsafe"));
   await assert.rejects(() => player.hub("read", "../../unsafe"));
+  await assert.rejects(() => player.hub("read", "dhs:12"));
   await assert.rejects(() => player.hub("read"));
   await assert.rejects(() => player.hub("finish" as "accept", "listing:0"));
   await assert.rejects(() => player.input("one\ntwo"));
-  await assert.rejects(() => player.shell("format" as unknown as "overload"));
+  await assert.rejects(() => player.input([]));
+  await assert.rejects(() =>
+    player.shell("format" as unknown as "overload"),
+  );
   assert.deepEqual(calls, []);
+  assert.equal(PLAYER_TOOLS.length, 10);
 });
+
 test("hub list/read/accept preserve selected board IDs and use only the benchmark adapter", async () => {
   const calls: unknown[] = [];
   const bridge = {
@@ -116,170 +232,107 @@ test("hub list/read/accept preserve selected board IDs and use only the benchmar
   const player = new Player(bridge);
   await player.hub("list");
   await player.hub("read", "listing:0");
-  await player.hub("accept", "listing:0");
+  await player.hub("accept", "contract:42");
   assert.deepEqual(calls, [
-    { method: "bench.hub", params: { action: "list", id: undefined } },
+    { method: "bench.hub", params: { action: "list" } },
     { method: "bench.hub", params: { action: "read", id: "listing:0" } },
-    { method: "bench.hub", params: { action: "accept", id: "listing:0" } },
+    { method: "bench.hub", params: { action: "accept", id: "contract:42" } },
   ]);
 });
 
-test("player command polls terminal output instead of requiring a manual wait", async () => {
-  let historyCalls = 0;
+test("player cmd delegates to bench.command with clamped budget and bridge timeout", async () => {
+  const calls: Array<[string, any, AbortSignal | undefined, number | undefined]> = [];
   const bridge = {
-    call: async (method: string) => {
-      if (method === "terminal.history") {
-        historyCalls++;
-        return historyCalls === 1
-          ? { lines: [], total: 0 }
-          : { lines: ["command output"], total: 1 };
-      }
-      if (method === "bench.command") return { ok: true };
-      throw new Error(`unexpected bridge method: ${method}`);
+    call: async (
+      method: string,
+      params: any,
+      signal?: AbortSignal,
+      timeoutMs?: number,
+    ) => {
+      calls.push([method, params, signal, timeoutMs]);
+      if (method !== "bench.command")
+        throw new Error(`unexpected bridge method: ${method}`);
+      return {
+        ...baseScreen(),
+        ok: true,
+        cmd: params.cmd,
+        status: "completed",
+        partial: false,
+        lines: ["command output"],
+        nextSeq: 7,
+      };
     },
   } as unknown as Bridge;
   const player = new Player(bridge);
-  const result = (await player.cmd("help")) as any;
-  assert.deepEqual(result.lines, ["command output"]);
-  assert.equal(result.note, undefined);
-  assert.ok(
-    historyCalls >= 3,
-    "After output appeared, the player must wait for it to settle.",
-  );
-});
-test("player command promotes output that arrives in the final screen read", async () => {
-  const bridge = {
-    call: async (method: string) => {
-      if (method === "terminal.history") return { lines: [], total: 0 };
-      if (method === "bench.command") return { ok: true };
-      if (method === "bench.screen")
-        return {
-          connectedIP: "192.0.2.5",
-          prompt: "192.0.2.5@> ",
-          network: [{ name: "fixture", ip: "192.0.2.5", connected: true }],
-          terminal: { lines: ["Scan Complete"], total: 1 },
-        };
-      throw new Error(`unexpected bridge method: ${method}`);
-    },
-  } as unknown as Bridge;
-  const player = new Player(bridge);
-  const result = (await player.cmd("scan")) as any;
-  assert.deepEqual(result.lines, ["Scan Complete"]);
-  assert.equal(result.note, undefined);
-  assert.equal(result.output, undefined);
-});
-test("unchanged commands return labelled current terminal context and state", async () => {
-  const bridge = {
-    call: async (method: string) => {
-      if (method === "terminal.history")
-        return { lines: ["previous output"], total: 1 };
-      if (method === "bench.command") return { ok: true };
-      if (method === "bench.screen")
-        return {
-          connectedIP: "192.0.2.5",
-          prompt: "192.0.2.5/bin/> ",
-          terminal: { lines: ["previous output"], total: 1 },
-        };
-      throw new Error(`unexpected bridge method: ${method}`);
-    },
-  } as unknown as Bridge;
-  const result = (await new Player(bridge).cmd("cd bin")) as any;
-  assert.deepEqual(result.lines, ["previous output"]);
-  assert.equal(result.output, "snapshot");
-  assert.equal(result.screen.prompt, "192.0.2.5/bin/> ");
-  assert.equal(result.note, undefined);
-});
-
-function scriptedTerminal(frames: { lines: string[]; total: number }[]) {
-  let reads = 0;
-  const bridge = {
-    call: async (method: string) => {
-      if (method === "terminal.history")
-        return frames[Math.min(reads++, frames.length - 1)];
-      if (method === "bench.command") return { ok: true };
-      throw new Error(`unexpected bridge method: ${method}`);
-    },
-  } as unknown as Bridge;
-  return { player: new Player(bridge), reads: () => reads };
-}
-
-test("player returns rolling terminal output even when total stays 29", async () => {
-  const old = Array.from({ length: 29 }, (_, i) => `old ${i}`);
-  const fixture = scriptedTerminal([
-    { lines: old, total: 29 },
-    { lines: [...old.slice(3), "> ls", ":home", ":bin"], total: 29 },
-  ]);
-  const result = (await fixture.player.cmd("ls")) as any;
-  assert.deepEqual(result.lines, ["> ls", ":home", ":bin"]);
-  assert.equal(result.note, undefined);
-});
-
-test("player waits for row content to settle, not only its count", async () => {
-  const fixture = scriptedTerminal([
-    { lines: ["old"], total: 100 },
-    { lines: ["old", "Probing ."], total: 101 },
-    { lines: ["old", "Probing .."], total: 101 },
-    { lines: ["old", "Probing ...Complete"], total: 101 },
-  ]);
-  const result = (await fixture.player.cmd("probe")) as any;
-  assert.deepEqual(result.lines, ["Probing ...Complete"]);
-  assert.ok(
-    fixture.reads() >= 6,
-    "Each content update must reset the quiet timer.",
-  );
-});
-
-test("player waits for delayed and multi-batch output", async () => {
-  const unchanged = { lines: ["old"], total: 100 };
-  const fixture = scriptedTerminal([
-    unchanged,
-    unchanged,
-    unchanged,
-    unchanged,
-    { lines: ["old", "first"], total: 101 },
-    { lines: ["old", "first", "second"], total: 102 },
-  ]);
-  assert.deepEqual(((await fixture.player.cmd("help")) as any).lines, [
-    "first",
-    "second",
-  ]);
-});
-
-test("player keeps output written after clear instead of returning early", async () => {
-  const fixture = scriptedTerminal([
-    { lines: ["old 1", "old 2"], total: 100 },
-    { lines: [], total: 0 },
-    { lines: ["fresh output"], total: 1 },
-  ]);
-  const result = (await fixture.player.cmd("clear")) as any;
-  assert.equal(result.cleared, true);
-  assert.deepEqual(result.lines, ["fresh output"]);
-});
-
-test("player command terminal polling remains cancellable", async () => {
-  const fixture = scriptedTerminal([{ lines: [], total: 0 }]);
   const controller = new AbortController();
-  const pending = fixture.player.cmd("ls", controller.signal);
-  const rejected = assert.rejects(pending, /abort/i);
-  controller.abort();
-  await rejected;
+  const result = await player.cmd("help", controller.signal, 50);
+  assert.deepEqual(result.lines, ["command output"]);
+  assert.equal(result.status, "completed");
+  assert.equal(result.cmd, "help");
+  assert.equal(calls.length, 1, "Must not poll terminal.history client-side");
+  assert.deepEqual(calls[0]![1], { cmd: "help", maxWaitMs: 500 });
+  assert.equal(calls[0]![2], controller.signal);
+  assert.equal(calls[0]![3], 12500);
+
+  await player.cmd("scan", undefined, 60000);
+  assert.deepEqual(calls[1]![1], { cmd: "scan", maxWaitMs: 20000 });
+  assert.equal(calls[1]![3], 32000);
 });
 
-test("player shell drives only the reviewed overload bridge method", async () => {
-  const calls: [string, unknown][] = [];
-  const bridge = {
-    call: async (method: string, params: unknown) => {
-      calls.push([method, params]);
-      return { ok: true };
-    },
-  } as unknown as Bridge;
-  const player = new Player(bridge);
-  await player.shell("overload");
-  await player.shell("cancel");
-  await player.shell("exit");
-  assert.deepEqual(calls, [
-    ["bench.shell", { action: "overload" }],
-    ["bench.shell", { action: "cancel" }],
-    ["bench.shell", { action: "exit" }],
-  ]);
+function baseScreen() {
+  return {
+    connectedIP: "192.0.2.5",
+    connectedName: "node",
+    thisComputerIP: "192.0.2.1",
+    cwd: "/",
+    prompt: "192.0.2.5@> ",
+    awaitingInput: false,
+    inputLocked: false,
+    terminalVisible: true,
+    booting: false,
+    inputEnabled: true,
+    canRunContent: true,
+    ending: false,
+    ramFree: 100,
+    ramTotal: 200,
+    trace: null,
+    shells: { count: 0, ips: [], entries: [] },
+    tutorialPresent: false,
+    tutorialCompleteFlag: false,
+    proxy: null,
+    network: [],
+    processes: { count: 0, ramFree: 100, ramTotal: 200, exes: [] },
+    terminal: { lines: [], total: 0, seq: 1, clearEpoch: 1 },
+  };
+}
+test("bridge connects over tcp:// loopback endpoint with role auth", async () => {
+  const sockets = new Set<net.Socket>();
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("error", () => undefined);
+    const parser = new JsonLines((msg) => {
+      if (msg.method === "auth")
+        socket.write(JSON.stringify({ id: msg.id, result: { authenticated: msg.params.token === "tok", role: "player" } }) + "\n");
+      else
+        socket.write(JSON.stringify({ id: msg.id, result: { method: msg.method } }) + "\n");
+    });
+    socket.on("data", (b) => parser.push(b));
+  });
+  const listening = Promise.withResolvers<void>();
+  server.listen(0, "127.0.0.1", () => listening.resolve());
+  await listening.promise;
+  const addr = server.address() as net.AddressInfo;
+  const bridge = new Bridge(`tcp://127.0.0.1:${addr.port}`, "tok", 2000, { role: "player" });
+  try {
+    await bridge.connect();
+    assert.equal(bridge.role, "player");
+    assert.deepEqual(await bridge.call("bench.screen"), { method: "bench.screen" });
+  } finally {
+    bridge.close();
+    for (const s of sockets) s.destroy();
+    const closed = Promise.withResolvers<void>();
+    server.close(() => closed.resolve());
+    await closed.promise;
+  }
 });

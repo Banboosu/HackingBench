@@ -17,14 +17,18 @@
     "test": "bun test ./test",
     "check": "bun run typecheck && bun run test",
     "smoke:pi": "bun --no-install scripts/smoke-pi.ts",
+    "smoke:e2e": "bun --no-install scripts/smoke-e2e.ts",
     "smoke:tui": "bun --no-install scripts/smoke-tui.ts",
-    "smoke:game": "bun --no-install scripts/smoke-game.ts"
+    "smoke:game": "bun --no-install scripts/smoke-game.ts",
+    "smoke:matrix": "bun --no-install scripts/smoke-matrix.ts",
+    "bench": "bun --no-install src/cli.tsx bench"
   },
   "dependencies": {
-    "@earendil-works/pi-ai": "1.5.0",
-    "@earendil-works/pi-coding-agent": "1.5.0",
-    "@earendil-works/pi-tui": "1.5.0",
+    "@earendil-works/pi-ai": "1.12.0",
+    "@earendil-works/pi-coding-agent": "1.12.0",
+    "@earendil-works/pi-tui": "1.12.0",
     "fflate": "0.8.2",
+    "typebox": "1.3.27",
     "zod": "4.3.6"
   },
   "devDependencies": {

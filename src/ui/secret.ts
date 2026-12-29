@@ -11,7 +11,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { literalApiKey } from "../pi/project.js";
 
-/** Pi 1.5's LoginDialog currently ignores AuthPrompt.type === secret.
+/** Pi 1.12's LoginDialog still ignores AuthPrompt.type === secret.
  * Keep native /login/auth/storage, replacing only the secret prompt renderer. */
 export class NativeSecretPrompts {
   context?: ExtensionContext;

@@ -48,7 +48,9 @@ export function steamLibraryPaths(text: string): string[] {
     m[1]!.replace(/\\\\/g, "\\"),
   );
 }
-export async function findGame(): Promise<string | undefined> {
+export async function findGame(
+  signal?: AbortSignal,
+): Promise<string | undefined> {
   const steam = new Set<string>([
     path.join(
       process.env["ProgramFiles(x86)"] ?? "C:/Program Files (x86)",
@@ -61,7 +63,7 @@ export async function findGame(): Promise<string | undefined> {
       const registry = await command(
         "reg.exe",
         ["query", "HKCU\\Software\\Valve\\Steam", "/v", "SteamPath"],
-        { timeout: 5000 },
+        { timeout: 5000, signal },
       );
       const value = registry.match(/SteamPath\s+REG_SZ\s+(.+)/)?.[1]?.trim();
       if (value) steam.add(value);
@@ -88,7 +90,11 @@ export async function findGame(): Promise<string | undefined> {
   }
   return undefined;
 }
-export async function inspect(config: BenchConfig): Promise<Environment> {
+export async function inspect(
+  config: BenchConfig,
+  signal?: AbortSignal,
+): Promise<Environment> {
+  signal?.throwIfAborted();
   const problems: string[] = [];
   if (!supportedBun())
     problems.push(`Bun >=${MIN_BUN_VERSION} is required; use bun run start.`);
@@ -100,19 +106,23 @@ export async function inspect(config: BenchConfig): Promise<Environment> {
   let piVersion: string | undefined;
   if (pi) {
     try {
-      piVersion = (await command(pi, ["--version"], { timeout: 15000 })).trim();
+      piVersion = (
+        await command(pi, ["--version"], { timeout: 15000, signal })
+      ).trim();
     } catch {
+      signal?.throwIfAborted();
       problems.push("Could not run pi --version.");
     }
-    if (piVersion && !/\b1\.5\.0\b/.test(piVersion))
+    if (piVersion && !/\b1\.12\.0\b/.test(piVersion))
       problems.push(
-        `This adapter is validated against pi 1.5.0; found ${piVersion}.`,
+        `This adapter is validated against pi 1.12.0; found ${piVersion}.`,
       );
   } else
     problems.push(
-      "pi.exe is not on PATH. Install pi 1.5.0 or set piExecutable.",
+      "pi.exe is not on PATH. Install pi 1.12.0 or set piExecutable.",
     );
-  const gameSource = config.gameSource || (await findGame());
+  const gameSource = config.gameSource || (await findGame(signal));
+  signal?.throwIfAborted();
   if (!gameSource || !(await exists(path.join(gameSource, "Hacknet.exe"))))
     problems.push(
       "Hacknet installation not found. Set its folder in Configure.",
@@ -122,14 +132,6 @@ export async function inspect(config: BenchConfig): Promise<Environment> {
   const prepared = await exists(
     path.join(RUNTIME, "game", ".hackingbench-install.json"),
   );
-  if (
-    !(await exists(
-      path.join(ROOT, "vendor", "hnpf-mcp", "bridge", "Executor.cs"),
-    ))
-  )
-    problems.push(
-      "HNPF-MCP source missing; run git submodule update --init --recursive.",
-    );
   return {
     platform: process.platform,
     runtime: runtimeDescription(),

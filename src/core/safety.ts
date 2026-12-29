@@ -24,8 +24,30 @@ export const BLOCKED_COMMANDS = [
   "removeflag",
   "takeadmin",
   "take_admin",
+  "firsttimeinitdswhupwnemfdsiuoewnmdsmffdjsklanfeebfjkalnbmsdakj",
 ] as const;
-const blocked = new Set<string>(BLOCKED_COMMANDS);
+const BLOCKED_LOOKUP: Record<string, true> = {
+  mcp: true,
+  loadmission: true,
+  loadactions: true,
+  dscan: true,
+  debug: true,
+  sudo: true,
+  execute: true,
+  quit: true,
+  fasthack: true,
+  revealall: true,
+  getstring: true,
+  setflag: true,
+  clearflag: true,
+  set_flag: true,
+  clear_flag: true,
+  addflag: true,
+  removeflag: true,
+  takeadmin: true,
+  take_admin: true,
+  firsttimeinitdswhupwnemfdsiuoewnmdsmffdjsklanfeebfjkalnbmsdakj: true,
+};
 export const PLAYER_TOOLS = [
   "hn_cmd",
   "hn_shell",
@@ -47,18 +69,19 @@ export function validateCommand(input: unknown): string {
     throw new Error(
       "Control characters and non-ASCII whitespace are forbidden.",
     );
-  if (/[&|;`$()<>\\:]/u.test(input))
-    throw new Error("Shell syntax, drive paths and UNC paths are forbidden.");
-  if (/(^|[ /])\.\.([ /]|$)/u.test(input))
-    throw new Error("Parent-directory traversal is forbidden.");
   const cmd = input.trim();
+  if (!cmd) throw new Error("Command must not be blank.");
+  // Arguments go to Hacknet's virtual ProgramRunner (split on ' '), never a host
+  // shell. Only backslashes are rejected anywhere to forbid UNC/host paths.
+  if (cmd.includes("\\"))
+    throw new Error("Backslash and UNC paths are forbidden.");
   const first = cmd.split(" ")[0]!.toLowerCase();
   // Commands are bare names. Reject path-shaped first tokens so a debug/cheat
   // name cannot be smuggled in as ./mcp or /bin/loadmission.
-  if (/[\\/]/.test(first))
+  if (first.includes("/") || first.includes("\\"))
     throw new Error("Command names must be bare game commands or executables.");
   const base = first.endsWith(".exe") ? first.slice(0, -4) : first;
-  if (blocked.has(first) || blocked.has(base))
+  if (BLOCKED_LOOKUP[first] || BLOCKED_LOOKUP[base])
     throw new Error(`Command is blocked by the game safety policy: ${first}`);
   return cmd;
 }

@@ -1,12 +1,24 @@
 import assert from "node:assert/strict";
 import { Player } from "../src/game/player.js";
+import type {
+  HubListResult,
+  MailAttachment,
+  MailReadResult,
+  PlayerScreenView,
+} from "../src/game/protocol.js";
+
+interface MailAccount {
+  ip: string;
+  username: string;
+  password: string;
+}
 
 // API-free scripted PLAYER gameplay, not an agent hint or a completion shortcut.
 // All target IPs/accounts below come from this new campaign's own mail/terminal.
 export async function campaignFixture(player: Player): Promise<void> {
-  const screen = () => player.screen() as Promise<any>;
+  const screen = () => player.screen();
   const cmd = async (value: string) => {
-    const result = (await player.cmd(value)) as any;
+    const result = await player.cmd(value);
     console.log("CAMPAIGN COMMAND:", JSON.stringify(result));
     // rm is a background command with a native dot animation, not an exe in
     // ps. A quiet terminal does not imply the deletion has committed yet.
@@ -16,7 +28,7 @@ export async function campaignFixture(player: Player): Promise<void> {
   };
   const until = async (
     label: string,
-    predicate: (view: any) => boolean,
+    predicate: (view: PlayerScreenView) => boolean,
     seconds = 40,
   ) => {
     const end = Date.now() + seconds * 1000;
@@ -28,38 +40,58 @@ export async function campaignFixture(player: Player): Promise<void> {
   };
   const idle = () =>
     until("program completion", (s) =>
-      s.processes.exes.every((p: any) => p.type === "ShellExe"),
+      s.processes.exes.every((p) => p.type === "ShellExe"),
     );
-  const readMail = () => player.mail("read", 0) as Promise<any>;
-  const reply = async () => {
-    const result = (await player.reply(0, "complete")) as any;
+  const hubList = async (): Promise<HubListResult> => {
+    const result = await player.hub("list");
+    assert.ok("hubs" in result, "Expected hub list result.");
+    return result;
+  };
+  const readNewestMail = async (): Promise<MailReadResult> => {
+    const list = await player.mail("list");
+    assert.ok("mails" in list, "Expected mail list result.");
+    const first = list.mails[0];
+    assert.ok(first, "Expected at least one mail in the inbox.");
+    const read = await player.mail("read", first.id);
+    assert.ok("body" in read, "Expected mail read result.");
+    return read;
+  };
+  const reply = async (targetId?: string) => {
+    const id = targetId ?? (await readNewestMail()).id;
+    const result = await player.reply(id, "complete");
     assert.equal(
       result.completed,
       true,
       JSON.stringify(result) + " " + JSON.stringify(await screen()),
     );
     await player.wait(0.5);
-    return readMail();
+    return readNewestMail();
   };
-  const links = (mail: any) =>
-    Array.from(
-      mail.body.matchAll(/link#%#([^#\r\n]+)#%#([\d.]+)/g),
-      (m: any) => ({ name: m[1], ip: m[2] }),
+  const links = (mail: MailReadResult) =>
+    mail.attachments
+      .filter(
+        (a): a is Extract<MailAttachment, { type: "link" }> =>
+          a.type === "link",
+      )
+      .map((a) => ({ name: a.label, ip: a.ip }));
+  const account = (mail: MailReadResult): MailAccount => {
+    const a = mail.attachments.find(
+      (item): item is Extract<MailAttachment, { type: "account" }> =>
+        item.type === "account",
     );
-  const account = (mail: any) => {
-    const m = mail.body.match(
-      /account#%#([^#\r\n]+)#%#([\d.]+)#%#([^#\r\n]+)#%#([^#\r\n]+)/,
-    );
-    assert.ok(m, "Expected account attached to the player's mail.");
-    return { ip: m[2], username: m[3], password: m[4] };
+    assert.ok(a, "Expected account attached to the player's mail.");
+    return { ip: a.ip, username: a.username, password: a.password };
   };
-  const login = async (credentials: ReturnType<typeof account>) => {
+  const login = async (credentials: MailAccount) => {
     await cmd("connect " + credentials.ip);
-    await cmd("login");
-    await player.input(credentials.username);
-    await until("password prompt", (s) => /Password/i.test(s.prompt), 5);
-    await player.input(credentials.password);
-    await until("login finished", (s) => !s.awaitingInput, 5);
+    const loginView = await cmd("login");
+    assert.equal(loginView.awaitingInput, true);
+    const inputView = await player.input([
+      credentials.username,
+      credentials.password,
+    ]);
+    assert.equal(inputView.ok, true, JSON.stringify(inputView));
+    await until("login finished", (s) => !s.awaitingInput, 10);
   };
   const hack = async (ip: string, ssh = true, proxy = false, ftp = false) => {
     await cmd("connect " + ip);
@@ -88,7 +120,7 @@ export async function campaignFixture(player: Player): Promise<void> {
     "CAMPAIGN: first contact through ordinary mail and terminal gameplay.",
   );
   const localIP = (await screen()).thisComputerIP;
-  await readMail();
+  await readNewestMail();
   await cmd("connect " + localIP);
   await cmd("cd bin");
   await cmd("rm SecurityTracer.exe");
@@ -122,7 +154,7 @@ export async function campaignFixture(player: Player): Promise<void> {
   await player.wait(1);
   const invitationEnd = Date.now() + 20000;
   do {
-    mail = await readMail();
+    mail = await readNewestMail();
     if (/Entropy/.test(mail.sender)) break;
     await player.wait(1);
   } while (Date.now() < invitationEnd);
@@ -130,15 +162,15 @@ export async function campaignFixture(player: Player): Promise<void> {
   console.log(
     "CAMPAIGN: Entropy admission; public educational articles are readable without admin.",
   );
-  const newsIP = links(mail)[0].ip;
+  const newsIP = links(mail)[0]!.ip;
   await cmd("connect " + archiveIP);
-  const articles = (await player.hub("list")) as any;
-  const article = articles.hubs[0].missions[0];
+  const articles = await hubList();
+  const article = articles.hubs[0]!.missions[0]!;
   assert.equal(article.kind, "article");
   assert.equal(article.canAccept, false);
-  const lesson = (await player.hub("read", article.id)) as any;
-  assert.ok(lesson.body.length > 20);
-  await assert.rejects(() => player.hub("accept", article.id), /article board/);
+  const lesson = await player.hub("read", article.id);
+  assert.ok("body" in lesson && lesson.body.length > 20);
+  await assert.rejects(() => player.hub("accept", article.id), /article board/i);
   await hack(newsIP, true, true);
   await cmd("cd MsgBoard");
   await cmd("cd listings");
@@ -164,23 +196,23 @@ export async function campaignFixture(player: Player): Promise<void> {
   await cmd("connect " + boardAccount.ip);
   await assert.rejects(() => player.hub("list"), /Log in/);
   await login(boardAccount);
-  const listings = (await player.hub("list")) as any;
-  const pointClicker = listings.hubs[0].missions.find(
-    (m: any) => m.title === "Point Clicker",
+  const listings = await hubList();
+  const pointClicker = listings.hubs[0]!.missions.find(
+    (m) => m.title === "Point Clicker",
   );
   assert.ok(pointClicker, "Entropy contract not listed.");
   assert.equal(pointClicker.kind, "contract");
   assert.equal(pointClicker.canAccept, true);
   await assert.rejects(
     () => player.hub("accept", "listing:9999"),
-    /numeric listing ID/,
+    /listing ID|stale|Unknown/i,
   );
   await assert.rejects(
     () => player.hub("accept", "listing:Point_Clicker"),
-    /numeric listing ID/,
+    /listing ID|stale|Unknown/i,
   );
-  const posting = (await player.hub("read", pointClicker.id)) as any;
-  assert.ok(posting.body.length > 20);
+  const posting = await player.hub("read", pointClicker.id);
+  assert.ok("body" in posting && posting.body.length > 20);
   for (const key of [
     "goals",
     "reloadGoalsSourceFile",
@@ -189,28 +221,29 @@ export async function campaignFixture(player: Player): Promise<void> {
     "password",
   ])
     assert.equal(key in posting, false);
-  const accepted = (await player.hub("accept", pointClicker.id)) as any;
-  assert.equal(accepted.ok, true);
-  const remaining = (await player.hub("list")) as any;
+  const accepted = await player.hub("accept", pointClicker.id);
+  assert.equal("ok" in accepted && accepted.ok, true);
+  const remaining = await hubList();
   assert.equal(
-    remaining.hubs[0].missions.length,
-    listings.hubs[0].missions.length - 1,
+    remaining.hubs[0]!.missions.length,
+    listings.hubs[0]!.missions.length - 1,
   );
   assert.ok(
-    remaining.hubs[0].missions.every(
-      (m: any) => m.title !== "Point Clicker" && !m.canAccept,
+    remaining.hubs[0]!.missions.every(
+      (m) => m.title !== "Point Clicker" && !m.canAccept,
     ),
   );
   await assert.rejects(
-    () => player.hub("accept", remaining.hubs[0].missions[0].id),
+    () => player.hub("accept", remaining.hubs[0]!.missions[0]!.id),
     /already active/,
   );
-  mail = await readMail();
+  mail = await readNewestMail();
   assert.ok(
     links(mail).length > 0,
     "Native Accept failed to deliver task mail/link.",
   );
   assert.match(mail.subject, /Point.?Clicker/i);
+  const taskMailId = mail.id as string;
   // Complete the actual first contract via its newly delivered target/link.
   // Discover the requested file from the target's normal directory listing.
   console.log(
@@ -230,7 +263,10 @@ export async function campaignFixture(player: Player): Promise<void> {
     "The client's named Point Clicker save was not visible in the save directory.",
   );
   await cmd("rm " + save.trim());
-  assert.equal(((await player.reply(0, "complete")) as any).completed, true);
+  assert.equal(
+    (await player.reply(taskMailId, "complete")).completed,
+    true,
+  );
   await player.shell("exit");
   await until("shell shutdown", (s) => s.shells.count === 0);
   console.log(

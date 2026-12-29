@@ -11,7 +11,12 @@ import {
   validateProjectAuth,
   controllerEnvironment,
 } from "../src/pi/project.js";
-import { discoverModels, parseModels } from "../src/pi/discovery.js";
+import {
+  discoverModels,
+  manualModel,
+  parseModels,
+  piModel,
+} from "../src/pi/discovery.js";
 
 async function serverFor(handler: http.RequestListener) {
   const server = http.createServer(handler);
@@ -242,6 +247,67 @@ test("discovery cancellation stops a blocked HTTP response", async () => {
     await server.close();
   }
 });
+test("model parser extracts safe thinkingLevelMap, input modalities and reasoning hints", () => {
+  const models = parseModels({
+    data: [
+      {
+        id: "map-model",
+        thinking_level_map: {
+          high: null,
+          xhigh: "max-effort",
+          bogus: "low",
+          low: 42,
+        },
+        architecture: { input_modalities: ["text", "image"] },
+      },
+      { id: "vision-flag", supports_vision: true },
+      { id: "modalities-field", modalities: { input: ["text", "image"] } },
+      { id: "input-field", input_modalities: ["text", "image"] },
+      { id: "anthropic-caps", capabilities: { thinking: { supported: true } } },
+      { id: "anthropic-caps-bool", capabilities: { thinking: true } },
+      { id: "claude-sonnet-4-20250514" },
+      { id: "claude-opus-3-5" },
+      { id: "params-thinking", supported_parameters: ["thinking"] },
+      { id: "plain-model" },
+    ],
+  });
+  const byId = new Map(models.map((m) => [m.id, m]));
+  assert.deepEqual(byId.get("map-model")!.thinkingLevelMap, {
+    high: null,
+    xhigh: "max-effort",
+  });
+  assert.deepEqual(byId.get("map-model")!.input, ["text", "image"]);
+  assert.deepEqual(byId.get("vision-flag")!.input, ["text", "image"]);
+  assert.deepEqual(byId.get("modalities-field")!.input, ["text", "image"]);
+  assert.deepEqual(byId.get("input-field")!.input, ["text", "image"]);
+  for (const id of [
+    "anthropic-caps",
+    "anthropic-caps-bool",
+    "claude-sonnet-4-20250514",
+    "claude-opus-3-5",
+    "params-thinking",
+  ])
+    assert.equal(byId.get(id)!.reasoning, true, `${id} should be reasoning`);
+  assert.equal(byId.get("plain-model")!.reasoning, false);
+  assert.deepEqual(byId.get("plain-model")!.input, ["text"]);
+  assert.equal("thinkingLevelMap" in byId.get("plain-model")!, false);
+
+  const mapped = piModel(byId.get("map-model")!);
+  assert.deepEqual(mapped.thinkingLevelMap, {
+    high: null,
+    xhigh: "max-effort",
+  });
+  assert.equal("thinkingLevelMap" in piModel(byId.get("plain-model")!), false);
+  assert.equal(
+    "thinkingLevelMap" in manualModel(defaults(), false),
+    false,
+  );
+  assert.deepEqual(
+    manualModel(defaults(), true, { high: "high" }).thinkingLevelMap,
+    { high: "high" },
+  );
+});
+
 test("git ignores native auth files as well as runtime", async () => {
   const ignore = await readFile(path.join(ROOT, ".gitignore"), "utf8");
   assert.match(ignore, /^auth\.json$/m);

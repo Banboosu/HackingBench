@@ -141,7 +141,7 @@ const runtime = await createWorkbench(config, false, {
   inspectEnvironment: async () => ({
     platform: "win32",
     runtime: "Bun fixture",
-    piVersion: "1.5.0",
+    piVersion: "1.12.0",
     gameSource: "fixture-game",
     dlc: true,
     prepared: true,

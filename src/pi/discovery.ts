@@ -25,6 +25,9 @@ export const discoveredModelSchema = z.object({
     .array(z.enum(["text", "image"]))
     .min(1)
     .max(2),
+  thinkingLevelMap: z
+    .record(z.string(), z.union([z.string(), z.null()]))
+    .optional(),
 });
 export type DiscoveredModel = z.infer<typeof discoveredModelSchema>;
 const cacheSchema = z.object({
@@ -32,16 +35,104 @@ const cacheSchema = z.object({
   models: z.array(discoveredModelSchema).max(10000),
 });
 
+const THINKING_MAP_KEYS: Record<string, true> = {
+  off: true,
+  minimal: true,
+  low: true,
+  medium: true,
+  high: true,
+  xhigh: true,
+  max: true,
+};
+
+const remoteModelItemSchema = z.object({
+  id: z.unknown().optional(),
+  name: z.unknown().optional(),
+  context_window: z.unknown().optional(),
+  context_length: z.unknown().optional(),
+  max_context_length: z.unknown().optional(),
+  max_output_tokens: z.unknown().optional(),
+  max_tokens: z.unknown().optional(),
+  reasoning: z.unknown().optional(),
+  supported_parameters: z.unknown().optional(),
+  input_modalities: z.unknown().optional(),
+  architecture: z.unknown().optional(),
+  modalities: z.unknown().optional(),
+  supports_vision: z.unknown().optional(),
+  capabilities: z.unknown().optional(),
+  thinking_level_map: z.unknown().optional(),
+});
+type RemoteModelItem = z.infer<typeof remoteModelItemSchema>;
+
+function nestedRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function parseThinkingLevelMap(
+  value: unknown,
+): Record<string, string | null> | undefined {
+  const obj = nestedRecord(value);
+  if (!obj) return undefined;
+  const entries: Record<string, string | null> = {};
+  for (const [key, entry] of Object.entries(obj))
+    if (THINKING_MAP_KEYS[key] && (typeof entry === "string" || entry === null))
+      entries[key] = entry;
+  return Object.keys(entries).length ? entries : undefined;
+}
+
+function hasVisionInput(item: RemoteModelItem): boolean {
+  const lists: unknown[] = [item.input_modalities];
+  const architecture = nestedRecord(item.architecture);
+  if (architecture) lists.push(architecture.input_modalities);
+  const modalities = nestedRecord(item.modalities);
+  if (modalities) lists.push(modalities.input);
+  for (const list of lists)
+    if (Array.isArray(list) && list.includes("image")) return true;
+  return item.supports_vision === true;
+}
+
+function supportsThinking(
+  item: RemoteModelItem,
+  id: string,
+  params: unknown[],
+): boolean {
+  if (
+    item.reasoning === true ||
+    params.includes("reasoning_effort") ||
+    params.includes("thinking") ||
+    /deepseek.*(?:v4|reasoner)|(?:^|\/)o[134](?:-|$)/i.test(id) ||
+    /claude-(?:sonnet|opus|haiku)-[3-9]/i.test(id)
+  )
+    return true;
+  const capabilities = nestedRecord(item.capabilities);
+  if (capabilities) {
+    const thinking = capabilities.thinking;
+    if (
+      thinking === true ||
+      (typeof thinking === "object" &&
+        thinking !== null &&
+        (!("supported" in thinking) || thinking.supported !== false))
+    )
+      return true;
+  }
+  return false;
+}
+
 /** Remote catalog fields are data, never pi config, headers, credentials or commands. */
 export function parseModels(payload: unknown): DiscoveredModel[] {
-  const list = (payload as any)?.data;
+  const list = nestedRecord(payload)?.data;
   if (!Array.isArray(list) || list.length > 10000)
     throw new Error(
       "Model catalog must contain a data array with at most 10000 entries.",
     );
   const models = new Map<string, DiscoveredModel>();
-  for (const item of list) {
-    const parsedId = modelIdSchema.safeParse(item?.id);
+  for (const rawItem of list) {
+    const item: RemoteModelItem = remoteModelItemSchema.parse(
+      typeof rawItem === "object" && rawItem !== null ? rawItem : {},
+    );
+    const parsedId = modelIdSchema.safeParse(item.id);
     if (!parsedId.success) continue;
     const id = parsedId.data;
     const context = boundedInteger(
@@ -66,16 +157,15 @@ export function parseModels(payload: unknown): DiscoveredModel[] {
     const params = Array.isArray(item.supported_parameters)
       ? item.supported_parameters
       : [];
+    const thinkingLevelMap = parseThinkingLevelMap(item.thinking_level_map);
     models.set(id, {
       id,
       name: name || id,
-      reasoning:
-        item.reasoning === true ||
-        params.includes("reasoning_effort") ||
-        /deepseek.*(?:v4|reasoner)|(?:^|\/)o[134](?:-|$)/i.test(id),
+      reasoning: supportsThinking(item, id, params),
       contextWindow: context,
       maxTokens,
-      input: ["text"],
+      input: hasVisionInput(item) ? ["text", "image"] : ["text"],
+      ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
     });
   }
   if (!models.size)
@@ -212,6 +302,7 @@ export async function saveModelCache(
 export function manualModel(
   config: BenchConfig,
   reasoning: boolean,
+  thinkingLevelMap?: Record<string, string | null>,
 ): DiscoveredModel {
   return discoveredModelSchema.parse({
     id: config.model,
@@ -220,11 +311,14 @@ export function manualModel(
     contextWindow: config.contextWindow,
     maxTokens: config.maxOutputTokens,
     input: ["text"],
+    ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
   });
 }
 export function piModel(model: DiscoveredModel) {
+  const { thinkingLevelMap, ...base } = model;
   return {
-    ...model,
+    ...base,
+    ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   };
 }

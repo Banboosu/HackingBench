@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+bench-game/
+hacknet-bench-game/
+hacknet-cache/
+runs/
+skill-bench-runs/

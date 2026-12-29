@@ -4,16 +4,23 @@ import { JsonLines } from "../core/jsonl.js";
 import { terminate } from "../core/process.js";
 
 interface Pending {
-  resolve: (data: any) => void;
+  resolve: (value: unknown) => void;
   reject: (e: Error) => void;
   timer: NodeJS.Timeout;
+  cleanup: () => void;
 }
+
 export class PiRpc extends EventEmitter {
   private child?: ChildProcessWithoutNullStreams;
   private pending = new Map<string, Pending>();
   private sequence = 0;
   private closed = false;
   private stopping?: Promise<void>;
+
+  get pid(): number | undefined {
+    return this.child?.pid;
+  }
+
   start(
     executable: string,
     args: string[],
@@ -21,24 +28,38 @@ export class PiRpc extends EventEmitter {
   ): void {
     if (this.child || this.closed)
       throw new Error("Pi process already started or stopped.");
-    this.child = spawn(executable, args, {
+    const child = spawn(executable, args, {
       ...options,
       shell: false,
       windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
     });
+    this.child = child;
+    // A late EPIPE on stdin.end() or write must never crash the host process.
+    child.stdin.on("error", () => undefined);
     const parser = new JsonLines((record) => {
-      if (record.type === "response") {
-        const p = this.pending.get(record.id);
-        if (!p) return;
-        clearTimeout(p.timer);
-        this.pending.delete(record.id);
-        if (!record.success)
-          p.reject(new Error(record.error ?? `RPC ${record.command} failed.`));
-        else p.resolve(record.data);
-      } else this.emit("record", record);
+      try {
+        if (record && typeof record === "object" && record.type === "response") {
+          const p = typeof record.id === "string" ? this.pending.get(record.id) : undefined;
+          if (!p) return;
+          this.settle(p, record.id);
+          if (!record.success)
+            p.reject(new Error(String(record.error ?? `RPC ${record.command} failed.`)));
+          else p.resolve(record.data);
+        } else {
+          this.emit("record", record);
+        }
+      } catch (listenerError) {
+        queueMicrotask(() => {
+          try {
+            this.emit("listener_error", listenerError);
+          } catch {
+            // Listener failures never corrupt JSON framing or kill pi.
+          }
+        });
+      }
     });
-    this.child.stdout.on("data", (b) => {
+    child.stdout.on("data", (b) => {
       try {
         parser.push(b);
       } catch (e) {
@@ -46,66 +67,108 @@ export class PiRpc extends EventEmitter {
         void this.stop();
       }
     });
-    this.child.stderr.setEncoding("utf8");
-    this.child.stderr.on("data", (text) => this.emit("diagnostic", text));
-    this.child.on("error", (e) => this.fail(e));
-    this.child.on("close", (code, signal) => {
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (text) => this.emit("diagnostic", text));
+    child.on("error", (e) => this.fail(e));
+    child.on("close", (code, signal) => {
       const error = new Error(`Pi exited (code=${code}, signal=${signal}).`);
-      for (const p of this.pending.values()) {
-        clearTimeout(p.timer);
+      for (const [id, p] of [...this.pending]) {
+        this.settle(p, id);
         p.reject(error);
       }
-      this.pending.clear();
       if (!this.closed) this.emit("fault", error);
     });
   }
+
+  private settle(p: Pending, id: string): void {
+    clearTimeout(p.timer);
+    p.cleanup();
+    this.pending.delete(id);
+  }
+
   private fail(error: Error): void {
-    for (const p of this.pending.values()) {
-      clearTimeout(p.timer);
+    for (const [id, p] of [...this.pending]) {
+      this.settle(p, id);
       p.reject(error);
     }
-    this.pending.clear();
     if (!this.closed) this.emit("fault", error);
   }
+
   request<T = any>(
     type: string,
     fields: Record<string, unknown> = {},
     timeoutMs = 30000,
+    signal?: AbortSignal,
   ): Promise<T> {
-    if (!this.child || this.closed)
+    const child = this.child;
+    if (!child || this.closed)
       return Promise.reject(new Error("Pi RPC is not running."));
+    if (signal?.aborted)
+      return Promise.reject(new Error(`RPC request aborted: ${type}`));
     const id = `bench-${++this.sequence}`;
-    return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`Pi RPC timeout: ${type}`));
-      }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
-      this.child!.stdin.write(
-        JSON.stringify({ ...fields, type, id }) + "\n",
-        (e) => {
-          if (e) {
-            clearTimeout(timer);
-            this.pending.delete(id);
-            reject(e);
-          }
-        },
-      );
-    });
+    const { promise, resolve, reject } = Promise.withResolvers<T>();
+    const onAbort = () => {
+      const p = this.pending.get(id);
+      if (!p) return;
+      this.settle(p, id);
+      p.reject(new Error(`RPC request aborted: ${type}`));
+    };
+    const timer = setTimeout(() => {
+      const p = this.pending.get(id);
+      if (!p) return;
+      this.settle(p, id);
+      p.reject(new Error(`Pi RPC timeout: ${type}`));
+    }, timeoutMs);
+    const pending: Pending = {
+      resolve: (value) => resolve(value as T),
+      reject,
+      timer,
+      cleanup: () => signal?.removeEventListener("abort", onAbort),
+    };
+    this.pending.set(id, pending);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) {
+      onAbort();
+      return promise;
+    }
+    const onWriteError = (error?: Error | null) => {
+      const p = this.pending.get(id);
+      if (!p || !error) return;
+      this.settle(p, id);
+      p.reject(error);
+    };
+    try {
+      child.stdin.write(JSON.stringify({ ...fields, type, id }) + "\n", onWriteError);
+    } catch (error) {
+      const p = this.pending.get(id);
+      if (p) {
+        this.settle(p, id);
+        p.reject(error as Error);
+      }
+    }
+    return promise;
   }
+
   stop(): Promise<void> {
     if (this.stopping) return this.stopping;
     this.closed = true;
-    for (const p of this.pending.values()) {
-      clearTimeout(p.timer);
+    for (const [id, p] of [...this.pending]) {
+      this.settle(p, id);
       p.reject(new Error("Pi RPC stopped."));
     }
-    this.pending.clear();
     const child = this.child;
     this.stopping = (async () => {
-      if (!child) return;
-      child.stdin.end();
-      await terminate(child);
+      try {
+        if (!child) return;
+        try {
+          child.stdin.end();
+        } catch {
+          // stdin may already be destroyed.
+        }
+        await terminate(child);
+      } catch {
+        // Cleanup never rejects.
+      }
     })();
     return this.stopping;
   }

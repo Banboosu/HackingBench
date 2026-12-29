@@ -1,9 +1,9 @@
 import path from "node:path";
-import { mkdir } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { RUNTIME, validateEndpoint, type BenchConfig } from "./config.js";
 import { PiRpc } from "./pi/rpc.js";
-import { createJail } from "./pi/jail.js";
+import { buildPiConfig } from "./pi/jail.js";
 import { redact } from "./core/safety.js";
 
 /** Probe through pi itself, so API serialization/auth matches the actual run. No player tools. */
@@ -22,20 +22,12 @@ export async function testProvider(
   signal = signal ? AbortSignal.any([signal, deadline]) : deadline;
   const folder = path.join(RUNTIME, "preflight", randomUUID());
   await mkdir(folder, { recursive: true });
-  const jail = await createJail(config, folder, key, "", "");
-  const args: string[] = [];
-  for (let i = 0; i < jail.args.length; i++) {
-    if (["-e", "--tools", "--system-prompt"].includes(jail.args[i]!)) {
-      i++;
-      continue;
-    }
-    args.push(jail.args[i]!);
-  }
-  args.push(
-    "--no-tools",
-    "--system-prompt",
-    "You are a connectivity test. Reply READY. Do not call tools.",
-  );
+  const jail = await buildPiConfig(config, {
+    mode: "probe",
+    runDir: folder,
+    key,
+  });
+  const args = jail.args;
   const rpc = new PiRpc();
   let cancelWait: (() => void) | undefined;
   const abort = () => {
@@ -43,12 +35,12 @@ export async function testProvider(
   };
   signal?.addEventListener("abort", abort, { once: true });
   try {
-    const done = new Promise<string>((resolve, reject) => {
-      if (signal?.aborted) {
-        reject(new Error("Provider preflight cancelled."));
-        return;
-      }
-      cancelWait = () => reject(new Error("Provider preflight cancelled."));
+    const { promise: done, resolve, reject } =
+      Promise.withResolvers<string>();
+    cancelWait = () => reject(new Error("Provider preflight cancelled."));
+    if (signal?.aborted) {
+      reject(new Error("Provider preflight cancelled."));
+    } else {
       signal?.addEventListener("abort", cancelWait, { once: true });
       const settled = () => {
         if (cancelWait) signal?.removeEventListener("abort", cancelWait);
@@ -58,8 +50,12 @@ export async function testProvider(
       rpc.on("record", (e) => {
         if (e.type === "message_end" && e.message?.role === "assistant") {
           text = (e.message.content ?? [])
-            .filter((b: any) => b.type === "text")
-            .map((b: any) => b.text)
+            .filter(
+              (b: { type?: unknown; text?: unknown }) => b.type === "text",
+            )
+            .map((b: { text?: unknown }) =>
+              typeof b.text === "string" ? b.text : "",
+            )
             .join("");
           if (
             e.message.stopReason === "error" ||
@@ -78,7 +74,7 @@ export async function testProvider(
         settled();
         reject(error);
       });
-    });
+    }
     // Attach immediately so an early process failure cannot become an unhandled rejection.
     const observed = done.then(
       (value) => ({ value }),
@@ -100,5 +96,11 @@ export async function testProvider(
     signal?.removeEventListener("abort", abort);
     if (cancelWait) signal?.removeEventListener("abort", cancelWait);
     await rpc.stop();
+    await rm(folder, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 100,
+    }).catch(() => undefined);
   }
 }

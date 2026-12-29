@@ -101,7 +101,7 @@ export const BENCH_SETTINGS: readonly BenchSetting[] = [
   {
     key: "piExecutable",
     label: "pi.exe path",
-    help: "Windows-native pi 1.5.0 executable. Empty input means auto-detect (project install first).",
+    help: "Windows-native pi 1.12.0 executable. Empty input means auto-detect (project install first).",
   },
 ];
 export function benchSetting(key: string): BenchSetting {

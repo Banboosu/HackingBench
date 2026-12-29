@@ -1,0 +1,39 @@
+{
+  "name": "baseline-compare",
+  "repeats": 3,
+  "infraRetries": 1,
+  "concurrency": 1,
+  "maxAttemptWallMs": 0,
+  "kValues": [1, 2, 3],
+  "pausePolicy": {
+    "maxAutoResumes": 3,
+    "backoffMs": [2000, 5000, 15000]
+  },
+  "pricing": {
+    "inputPerMillion": 2.5,
+    "outputPerMillion": 10,
+    "cacheReadPerMillion": 0.25,
+    "currency": "USD"
+  },
+  "defaults": {
+    "knowledge": "L1",
+    "observation": "text",
+    "skipIntro": false,
+    "contextWindow": 128000,
+    "maxOutputTokens": 8192
+  },
+  "cells": [
+    {
+      "id": "think-high",
+      "model": "gpt-4.1",
+      "thinking": "high"
+    },
+    {
+      "id": "l0-thinking-off",
+      "model": "gpt-4.1",
+      "thinking": "off",
+      "knowledge": "L0",
+      "repeat": 5
+    }
+  ]
+}

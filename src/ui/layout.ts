@@ -7,12 +7,12 @@ import {
 } from "@earendil-works/pi-tui";
 
 /**
- * pi 1.5's normal chat layout puts a fixed-height widget below a growing
+ * pi 1.12's normal chat layout puts a fixed-height widget below a growing
  * transcript. This command-only workbench instead gives the deck that space.
  * Reuse the mounted native components and the SAME renderer/focus manager;
  * do not patch node_modules, private InteractiveMode fields, or input handling.
  * The public children order below is an explicit adapter contract for pinned
- * pi 1.5.0; refuse unexpected trees rather than accidentally dropping controls.
+ * pi 1.12.0; refuse unexpected trees rather than accidentally dropping controls.
  */
 export function mountDeckLayout(
   tui: TUI,
@@ -27,7 +27,7 @@ export function mountDeckLayout(
 
   if (tui.children.length !== 7)
     throw new Error(
-      "Unsupported pi control-deck component tree (expected pi 1.5.0 fullscreen).",
+      "Unsupported pi control-deck component tree (expected pi 1.12.0 fullscreen).",
     );
   const [
     document,
